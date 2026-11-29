@@ -69,6 +69,11 @@ export default function Store() {
   const [nostrCount, setNostrCount] = useState<number | null>(null);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const requestedIcons = useRef(new Set<string>());
+  // The direct relay discovery below (`kinds: [9900]`) does not depend on the
+  // category or search text, only on which relays are configured, so it is
+  // cached and only redone on an explicit refresh or a relay-list change —
+  // not on every category click or search.
+  const discoveryCache = useRef<{ key: string; ids: Set<string> } | null>(null);
 
   const relays = useMemo(() => asList<string>(config.relays), [config]);
   // CheckUpdates reports one status for every installed package. The Updates
@@ -94,24 +99,29 @@ export default function Store() {
   async function browse(refresh = false, categoryFilter = category, queryFilter = query, relayList = relays) {
     setLoading(true); setError('');
     try {
-      const relayEvents = new NPool({
-        open: (url) => new NRelay1(url),
-        reqRouter: (filters: NostrFilter[]) => new Map(relayList.map((url) => [url, filters])),
-        eventRouter: () => [],
-        eoseTimeout: 1500,
-      });
-      const discover = (async () => {
+      const relayKey = relayList.join(',');
+      const needsDiscovery = refresh || discoveryCache.current?.key !== relayKey;
+      const discover = needsDiscovery ? (async () => {
+        const relayEvents = new NPool({
+          open: (url) => new NRelay1(url),
+          reqRouter: (filters: NostrFilter[]) => new Map(relayList.map((url) => [url, filters])),
+          eventRouter: () => [],
+          eoseTimeout: 1500,
+        });
         try { return await relayEvents.query([{ kinds: [9900], limit: 1000 }]); }
         catch { return []; }
         finally { await relayEvents.close(); }
-      })();
+      })() : Promise.resolve(null);
       const [found, rows, cats] = await Promise.all([
         discover,
         rpc<PackageRow[]>('Search', { query: queryFilter, relay: relayList, include_untrusted: true, host_only: true, category: categoryFilter || undefined, refresh, sort: 'recent', limit: 96 }),
         rpc<{ category: string; count: number }[]>('ListCategories', { relay: relayList, include_untrusted: true, host_only: true }),
       ]);
-      const discoveredIds = new Set(found.map((event) => event.id));
-      setNostrCount(found.length);
+      const discoveredIds = found ? new Set(found.map((event) => event.id)) : discoveryCache.current!.ids;
+      if (found) {
+        discoveryCache.current = { key: relayKey, ids: discoveredIds };
+        setNostrCount(found.length);
+      }
       setResults(rows.filter((row) => discoveredIds.has(str(row.release_event_id))));
       setCategories(cats);
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not load the software catalogue.'); }
@@ -213,7 +223,7 @@ export default function Store() {
 
   async function refreshCatalogue() {
     setBusy(true);
-    try { await rpc('RefreshCatalogue', { relay: relays }); await browse(); setNotice('Catalogue refreshed.'); }
+    try { await rpc('RefreshCatalogue', { relay: relays }); await browse(true); setNotice('Catalogue refreshed.'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Catalogue refresh failed.'); }
     finally { setBusy(false); }
   }
