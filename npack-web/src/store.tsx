@@ -57,6 +57,7 @@ export default function Store() {
   const [busy, setBusy] = useState(false);
   const [operation, setOperation] = useState<OperationProgress | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [trustConfirm, setTrustConfirm] = useState(false);
@@ -112,10 +113,31 @@ export default function Store() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not connect to npackd.'); }
   }
 
+  async function refreshInstalled() {
+    setRefreshing(true); setError('');
+    try { await loadInstalled(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not load installed packages.'); }
+    finally { setRefreshing(false); }
+  }
+
+  async function checkUpdates() {
+    setRefreshing(true); setError('');
+    try { setUpdates(await rpc<Json[]>('CheckUpdates')); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not check for updates.'); }
+    finally { setRefreshing(false); }
+  }
+
+  async function runHealth() {
+    setRefreshing(true); setError('');
+    try { setHealth(await rpc<Json>('RunDoctor', { user: true })); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not run the health check.'); }
+    finally { setRefreshing(false); }
+  }
+
   useEffect(() => { void loadBase(); }, []);
   useEffect(() => {
-    if (page === 'updates') void rpc<Json[]>('CheckUpdates').then(setUpdates).catch((reason: unknown) => setError(String(reason)));
-    if (page === 'health') void rpc<Json>('RunDoctor', { user: true }).then(setHealth).catch((reason: unknown) => setError(String(reason)));
+    if (page === 'updates') void checkUpdates();
+    if (page === 'health') void runHealth();
   }, [page]);
 
   async function install(row: PackageRow, trustOnce: boolean) {
@@ -235,7 +257,7 @@ export default function Store() {
       </div>
     </aside>
     <main className="main">
-      <header className="topbar"><div className="crumb">npack <span>/</span> {selected ? displayName(selected) : pageTitle(page)}</div><div className="top-actions"><button className="icon-button" title="Refresh" onClick={() => page === 'browse' ? void browse(true) : void loadInstalled()}><RefreshCw size={17} /></button><span className="connection"><i /> LOCAL SERVICE</span></div></header>
+      <header className="topbar"><div className="crumb">npack <span>/</span> {selected ? displayName(selected) : pageTitle(page)}</div><div className="top-actions"><button className="icon-button" title="Refresh" disabled={loading || refreshing} onClick={() => { if (page === 'browse') void browse(true); else if (page === 'updates') void checkUpdates(); else if (page === 'health') void runHealth(); else void refreshInstalled(); }}><RefreshCw size={17} className={(loading || refreshing) ? 'spin' : ''} /></button><span className="connection"><i /> LOCAL SERVICE</span></div></header>
       <div className="content">
         {error && <div className="banner error-banner"><AlertTriangle size={17} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
         {notice && <div className="banner success-banner"><Check size={17} /><span>{notice}</span><button onClick={() => setNotice('')}><X size={16} /></button></div>}
@@ -248,9 +270,9 @@ export default function Store() {
             <div className="browse-layout"><aside className="categories"><div className="section-label">CATEGORIES</div><button className={!category ? 'chosen' : ''} onClick={() => { setCategory(''); void browse(false, ''); }}>Everything <span>{results.length}</span></button>{categories.map((item) => <button key={item.category} className={category === item.category ? 'chosen' : ''} onClick={() => { setCategory(item.category); void browse(false, item.category); }}>{item.category}<span>{item.count}</span></button>)}</aside>
               <div className="results-grid">{loading ? <div className="empty"><LoaderCircle className="spin" /><span>Connecting to relays…</span></div> : results.length ? results.map((row) => <PackageCard key={`${row.publisher}/${row.name}/${row.version}`} row={row} onClick={() => select(row)} />) : <div className="empty"><Search size={24} /><b>No packages found</b><span>Try a different search or refresh the catalogue.</span></div>}</div>
             </div>
-          </section> : page === 'installed' ? <section><PageHeading eyebrow="YOUR LIBRARY" title="Installed software" description="The packages currently on this computer." action={<button className="quiet-button" onClick={() => void loadInstalled()}><RefreshCw size={15} /> Refresh</button>} />{installed.length ? <div className="installed-list">{installed.map((row) => <div className="installed-row" key={`${row.publisher}/${row.name}`}><div className="app-glyph"><Package /></div><div className="installed-info"><b>{displayName(row)}</b><span>{row.version} <i>·</i> {publisherShort(row.npub ?? row.publisher)}</span></div><button className="quiet-button danger-text" onClick={() => setRemoveConfirm(row)}><Trash2 size={15} /> Remove</button></div>)}</div> : <EmptyState title="Nothing installed yet" detail="Browse the catalogue to find software for your system." action={<button className="primary-button" onClick={() => setPage('browse')}>Explore packages</button>} />}</section>
-            : page === 'updates' ? <section><PageHeading eyebrow="KEEP THINGS CURRENT" title="Updates" description="Review and install newer package versions." action={<button className="primary-button" onClick={() => void updateAll()} disabled={busy || availableUpdates.length === 0}><ArrowDownToLine size={16} /> Update all</button>} />{availableUpdates.length ? <div className="installed-list">{availableUpdates.map((item) => <div className="installed-row" key={str(item.reference)}><div className="app-glyph"><ArrowDownToLine /></div><div className="installed-info"><b>{str(item.reference)}</b><span>{str(item.current_version)} → {str(item.available_version)}</span></div></div>)}</div> : <EmptyState title="You’re all caught up" detail="We’ll show available updates here." action={<button className="quiet-button" onClick={() => void rpc<Json[]>('CheckUpdates').then(setUpdates).catch((reason: unknown) => setError(String(reason)))}><RefreshCw size={15} /> Check again</button>} />}</section>
-            : page === 'health' ? <section><PageHeading eyebrow="LOCAL SERVICE" title="System health" description="A quick check of npack’s configuration and package store." action={<button className="quiet-button" onClick={() => void rpc<Json>('RunDoctor', { user: true }).then(setHealth).catch((reason: unknown) => setError(String(reason)))}><RefreshCw size={15} /> Run check</button>} />{health && <div className="health-card"><div className="health-mark"><ShieldCheck /></div><div><b>{health.healthy === true ? 'Everything looks good' : 'Review these findings'}</b><p>{asList<Json>(health.findings).length} checks from the npack service</p></div></div>}<Findings value={health} /></section>
+          </section> : page === 'installed' ? <section><PageHeading eyebrow="YOUR LIBRARY" title="Installed software" description="The packages currently on this computer." action={<button className="quiet-button" onClick={() => void refreshInstalled()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>} />{installed.length ? <div className="installed-list">{installed.map((row) => <div className="installed-row" key={`${row.publisher}/${row.name}`}><div className="app-glyph"><Package /></div><div className="installed-info"><b>{displayName(row)}</b><span>{row.version} <i>·</i> {publisherShort(row.npub ?? row.publisher)}</span></div><button className="quiet-button danger-text" onClick={() => setRemoveConfirm(row)}><Trash2 size={15} /> Remove</button></div>)}</div> : refreshing ? <div className="empty"><LoaderCircle className="spin" /><span>Loading installed packages…</span></div> : <EmptyState title="Nothing installed yet" detail="Browse the catalogue to find software for your system." action={<button className="primary-button" onClick={() => setPage('browse')}>Explore packages</button>} />}</section>
+            : page === 'updates' ? <section><PageHeading eyebrow="KEEP THINGS CURRENT" title="Updates" description="Review and install newer package versions." action={<button className="primary-button" onClick={() => void updateAll()} disabled={busy || refreshing || availableUpdates.length === 0}><ArrowDownToLine size={16} /> Update all</button>} />{refreshing ? <div className="empty"><LoaderCircle className="spin" /><span>Checking for updates…</span></div> : availableUpdates.length ? <div className="installed-list">{availableUpdates.map((item) => <div className="installed-row" key={str(item.reference)}><div className="app-glyph"><ArrowDownToLine /></div><div className="installed-info"><b>{str(item.reference)}</b><span>{str(item.current_version)} → {str(item.available_version)}</span></div></div>)}</div> : <EmptyState title="You’re all caught up" detail="We’ll show available updates here." action={<button className="quiet-button" onClick={() => void checkUpdates()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} /> Check again</button>} />}</section>
+            : page === 'health' ? <section><PageHeading eyebrow="LOCAL SERVICE" title="System health" description="A quick check of npack’s configuration and package store." action={<button className="quiet-button" onClick={() => void runHealth()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} /> {refreshing ? 'Checking…' : 'Run check'}</button>} />{refreshing ? <div className="empty"><LoaderCircle className="spin" /><span>Running health check…</span></div> : health && <div className="health-card"><div className="health-mark"><ShieldCheck /></div><div><b>{health.healthy === true ? 'Everything looks good' : 'Review these findings'}</b><p>{asList<Json>(health.findings).length} checks from the npack service</p></div></div>}{!refreshing && <Findings value={health} />}</section>
             : <Settings config={config} onSave={async (relaysText, blossomText) => { try { const saved = await rpc<Json>('SaveConfig', { relays: relaysText.split('\n').map((x) => x.trim()).filter(Boolean), blossom: blossomText.split('\n').map((x) => x.trim()).filter(Boolean) }); setConfig(saved); setNotice('Preferences saved.'); void browse(true, category, query, asList<string>(saved.relays)); } catch (reason) { setError(String(reason)); } }} />}
       </div>
     </main>
