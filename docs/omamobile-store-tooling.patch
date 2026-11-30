@@ -1,0 +1,484 @@
+From 67d9ef251f0154fd37c4ee2df6abc1b81e3cad2a Mon Sep 17 00:00:00 2001
+From: npack review <review@npack.invalid>
+Date: Mon, 30 Nov 2026 21:18:36 +1100
+Subject: [PATCH] npk: add the .npk pipeline and the helix seed package
+
+tools/npk-convert turns a built Arch package (or a prepared payload)
+into a prefix-relative .npk: it drops Arch metadata, flattens usr/,
+rewrites Exec=, collects DT_NEEDED into runtime_requires, writes
+.npack/manifest.json and templates.txt, and packs with npack.
+
+npk/helix carries the metadata, the aarch64 PKGBUILD and a local build
+script used to validate the pipeline end to end.
+---
+ npk/README.md            |  74 ++++++++++++++++
+ npk/helix/PKGBUILD       |  66 ++++++++++++++
+ npk/helix/build-local.sh |  80 +++++++++++++++++
+ npk/helix/npk.json       |  23 +++++
+ tools/npk-convert        | 183 +++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 426 insertions(+)
+ create mode 100644 npk/README.md
+ create mode 100644 npk/helix/PKGBUILD
+ create mode 100755 npk/helix/build-local.sh
+ create mode 100644 npk/helix/npk.json
+ create mode 100755 tools/npk-convert
+
+diff --git a/npk/README.md b/npk/README.md
+new file mode 100644
+index 0000000..5849cef
+--- /dev/null
++++ b/npk/README.md
+@@ -0,0 +1,74 @@
++# npack seed apps
++
++Packages for the Omamobile app store, built from source and installed by
++npack under `~/.local`. The base system stays pacman; nothing here is an
++Arch package and nothing here is installed by pacman.
++
++## Layout
++
++```
++npk/<app>/npk.json        listing, publisher, arch, templates
++npk/<app>/PKGBUILD        aarch64 source build (Arch Linux ARM container)
++npk/<app>/build-local.sh  the same build on the host, for pipeline testing
++```
++
++## Build
++
++aarch64, in the Arch Linux ARM container:
++
++```sh
++tools/build-packages --import ... # or the container helper, then:
++# makepkg in npk/<app>, then convert:
++tools/npk-convert --meta npk/<app>/npk.json \
++  --pkg out/npk-<app>-<ver>-1-aarch64.pkg.tar.zst \
++  --output out/npk
++```
++
++On the build machine's own architecture (faster, for pipeline work):
++
++```sh
++NPACK=/path/to/npack npk/helix/build-local.sh
++```
++
++## Convert
++
++`tools/npk-convert` turns a built Arch package (or a prepared payload) into
++an `.npk`:
++
++- drops `.PKGINFO`, `.MTREE`, `.BUILDINFO`, `.INSTALL`, `.CHANGELOG`;
++- flattens `usr/` to the per-user prefix layout (`bin/`, `share/`, `lib/`);
++- rewrites `Exec=` in the desktop files named by `exec_rewrite`;
++- writes `.npack/manifest.json` and `.npack/templates.txt`;
++- collects `DT_NEEDED` sonames into `runtime_requires`, minus
++  `bundled_libraries`;
++- runs `npack pack` and writes a publishable manifest with the SHA-256.
++
++It never installs or publishes.
++
++## Publish
++
++```sh
++npack publish out/npk/<app>.manifest.json \
++  --artifact-url https://pkgs.omamobile.org/npk/<app>.npk
++```
++
++The publisher key must match the manifest. Seed packages use the store key;
++replace the placeholder in `npk.json` before publishing.
++
++## Install
++
++```sh
++npack install out/npk/<app>-<version>-linux-aarch64.npk --user
++```
++
++## Notes
++
++- Versions are SemVer (`25.7.1`, not `25.07.1`); the upstream string stays in
++  the listing.
++- Files that must name their own location carry `{{prefix}}` and are listed in
++  `templates.txt`; npack expands them at install time.
++- A thin package declares host libraries in `runtime_requires`; a hybrid one
++  bundles what the phone lacks in `lib/` and lists those sonames in
++  `bundled_libraries`.
++- GTK apps with GSettings need the `compile-schemas` post-install action; a
++  MIME database needs `update-mime-database`.
+diff --git a/npk/helix/PKGBUILD b/npk/helix/PKGBUILD
+new file mode 100644
+index 0000000..8259a79
+--- /dev/null
++++ b/npk/helix/PKGBUILD
+@@ -0,0 +1,66 @@
++# SPDX-License-Identifier: MIT
++# Helix as an npack app, built in the Arch Linux ARM container and converted
++# by tools/npk-convert. Adapted from Arch's helix PKGBUILD; the layout is the
++# npack one (prefix-relative, with a {{prefix}} wrapper).
++pkgname=npk-helix
++pkgver=25.07.1
++pkgrel=1
++pkgdesc="A post-modern modal text editor (npack package)"
++arch=('aarch64')
++url="https://helix-editor.com"
++license=('MPL-2.0')
++depends=('glibc' 'hicolor-icon-theme' 'libgcc' 'libstdc++')
++makedepends=('cargo' 'git')
++source=("$pkgname-$pkgver.tar.gz::https://github.com/helix-editor/helix/archive/$pkgver.tar.gz"
++        'fix-gotmpl-grammar-source.patch')
++b2sums=('aadcec0be8d13e3957ac2e032431bafe7a0b743f48532c9a2d888fae17ec85dcb3b38d24b9905b7a6fa0a1cf73b761992a79987b17a762ad42cf8370109d7a4d'
++        '897d4ffe09fe4c6a04221d19ee967e393a8c4122a680e5d8f21213c3cf1c07591a774cd754f5ce7b34adbb4f04a7eea5ca2708afd36d85c665a30df15ebf2103')
++options=('!lto')
++
++prepare() {
++  cd "$pkgname-$pkgver"
++  patch -Np1 -i ../fix-gotmpl-grammar-source.patch
++  sed -i 's|hx|helix|g' contrib/completion/hx.*
++  sed -i 's|hx|helix|g' contrib/Helix.desktop
++  cargo fetch --locked --target "$(rustc --print host-tuple)"
++}
++
++build() {
++  cd "$pkgname-$pkgver"
++  cargo build --frozen --release
++}
++
++package() {
++  cd "$pkgname-$pkgver"
++  install -Dm755 target/release/hx "$pkgdir/usr/lib/helix/hx"
++
++  local runtime_dir="$pkgdir/usr/lib/helix/runtime"
++  mkdir -p "$runtime_dir/grammars"
++  cp -r runtime/queries runtime/themes "$runtime_dir"
++  find runtime/grammars -type f -name '*.so' \
++    -exec install -Dm755 {} -t "$runtime_dir/grammars" \;
++  install -Dm644 runtime/tutor "$runtime_dir/tutor"
++
++  # npack expands {{prefix}} at install time, so the wrapper works under
++  # ~/.local and under / alike.
++  mkdir -p "$pkgdir/usr/bin"
++  cat > "$pkgdir/usr/bin/helix" <<'EOF'
++#!/bin/sh
++exec "{{prefix}}/lib/helix/hx" "$@"
++EOF
++  chmod 755 "$pkgdir/usr/bin/helix"
++
++  install -Dm644 contrib/Helix.desktop \
++    "$pkgdir/usr/share/applications/helix.desktop"
++  install -Dm644 contrib/helix.png \
++    "$pkgdir/usr/share/icons/hicolor/256x256/apps/helix.png"
++  install -Dm644 contrib/Helix.appdata.xml \
++    "$pkgdir/usr/share/metainfo/Helix.appdata.xml"
++  install -Dm644 contrib/completion/hx.bash \
++    "$pkgdir/usr/share/bash-completion/completions/helix"
++  install -Dm644 contrib/completion/hx.fish \
++    "$pkgdir/usr/share/fish/vendor_completions.d/helix.fish"
++  install -Dm644 contrib/completion/hx.zsh \
++    "$pkgdir/usr/share/zsh/site-functions/_helix"
++  install -Dm644 README.md "$pkgdir/usr/share/doc/helix/README.md"
++}
+diff --git a/npk/helix/build-local.sh b/npk/helix/build-local.sh
+new file mode 100755
+index 0000000..c2e9d89
+--- /dev/null
++++ b/npk/helix/build-local.sh
+@@ -0,0 +1,80 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++# Build Helix from source and turn it into an .npk.
++#
++# The aarch64 release build is the same recipe in the Arch Linux ARM
++# container (npk/helix/PKGBUILD); this script exists so the pipeline can be
++# exercised on the build machine's own architecture first.
++#
++#   NPACK=/path/to/npack npk/helix/build-local.sh
++set -euo pipefail
++
++ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
++VERSION=25.07.1
++WORK=${WORK:-$ROOT/out/npk/helix-build}
++SRC=$WORK/helix-$VERSION
++STAGE=$WORK/stage
++PATCH=$WORK/fix-gotmpl-grammar-source.patch
++ARCH=${ARCH:-$(uname -m)}
++
++mkdir -p "$WORK"
++if [[ ! -d $SRC ]]; then
++  echo "fetching helix $VERSION"
++  curl -fL "https://github.com/helix-editor/helix/archive/$VERSION.tar.gz" |
++    tar xz -C "$WORK"
++fi
++if [[ ! -f $PATCH ]]; then
++  curl -fL "https://gitlab.archlinux.org/archlinux/packaging/packages/helix/-/raw/main/fix-gotmpl-grammar-source.patch" \
++    -o "$PATCH"
++fi
++if [[ ! -f $SRC/.patched ]]; then
++  (cd "$SRC" && patch -Np1 -i "$PATCH")
++  touch "$SRC/.patched"
++fi
++
++echo "building helix $VERSION"
++(cd "$SRC" && cargo build --release --locked)
++
++rm -rf "$STAGE"
++mkdir -p "$STAGE"/{bin,lib/helix/runtime/grammars,share/applications} \
++  "$STAGE"/share/icons/hicolor/256x256/apps \
++  "$STAGE"/share/metainfo \
++  "$STAGE"/share/doc/helix \
++  "$STAGE"/share/bash-completion/completions \
++  "$STAGE"/share/fish/vendor_completions.d \
++  "$STAGE"/share/zsh/site-functions
++
++install -Dm755 "$SRC/target/release/hx" "$STAGE/lib/helix/hx"
++cp -r "$SRC/runtime/queries" "$SRC/runtime/themes" "$STAGE/lib/helix/runtime/"
++find "$SRC/runtime/grammars" -type f -name '*.so' \
++  -exec install -Dm755 {} -t "$STAGE/lib/helix/runtime/grammars" \;
++install -Dm644 "$SRC/runtime/tutor" "$STAGE/lib/helix/runtime/tutor"
++
++cat > "$STAGE/bin/helix" <<'EOF'
++#!/bin/sh
++exec "{{prefix}}/lib/helix/hx" "$@"
++EOF
++chmod 755 "$STAGE/bin/helix"
++
++sed 's|hx|helix|g' "$SRC/contrib/Helix.desktop" \
++  > "$STAGE/share/applications/helix.desktop"
++install -Dm644 "$SRC/contrib/helix.png" \
++  "$STAGE/share/icons/hicolor/256x256/apps/helix.png"
++install -Dm644 "$SRC/contrib/Helix.appdata.xml" \
++  "$STAGE/share/metainfo/Helix.appdata.xml"
++sed 's|hx|helix|g' "$SRC/contrib/completion/hx.bash" \
++  > "$STAGE/share/bash-completion/completions/helix"
++sed 's|hx|helix|g' "$SRC/contrib/completion/hx.fish" \
++  > "$STAGE/share/fish/vendor_completions.d/helix.fish"
++sed 's|hx|helix|g' "$SRC/contrib/completion/hx.zsh" \
++  > "$STAGE/share/zsh/site-functions/_helix"
++install -Dm644 "$SRC/README.md" "$STAGE/share/doc/helix/README.md"
++
++META=$ROOT/npk/helix/npk.json
++if [[ $ARCH != aarch64 ]]; then
++  META=$WORK/npk-$ARCH.json
++  jq --arg arch "$ARCH" '.arch = $arch' "$ROOT/npk/helix/npk.json" > "$META"
++fi
++
++NPACK=${NPACK:-npack} "$ROOT/tools/npk-convert" \
++  --meta "$META" --payload "$STAGE" --output "$ROOT/out/npk" --npack "${NPACK:-npack}"
+diff --git a/npk/helix/npk.json b/npk/helix/npk.json
+new file mode 100644
+index 0000000..db4615b
+--- /dev/null
++++ b/npk/helix/npk.json
+@@ -0,0 +1,23 @@
++{
++  "publisher": "1111111111111111111111111111111111111111111111111111111111111111",
++  "name": "helix",
++  "version": "25.7.1",
++  "arch": "aarch64",
++  "summary": "A post-modern modal text editor",
++  "description": "Helix is a terminal-based modal text editor with multiple selections, built-in language servers, tree-sitter syntax highlighting and a Kakoune-inspired selection-first editing model.",
++  "homepage": "https://helix-editor.com",
++  "license": "MPL-2.0",
++  "categories": ["Development", "Editor"],
++  "icon": "share/icons/hicolor/256x256/apps/helix.png",
++  "desktop_file": "share/applications/helix.desktop",
++  "templates": [
++    "bin/helix",
++    "share/applications/helix.desktop"
++  ],
++  "exec_rewrite": {
++    "share/applications/helix.desktop": "helix"
++  },
++  "runtime_requires": [],
++  "bundled_libraries": [],
++  "post_install": []
++}
+diff --git a/tools/npk-convert b/tools/npk-convert
+new file mode 100755
+index 0000000..23900fa
+--- /dev/null
++++ b/tools/npk-convert
+@@ -0,0 +1,183 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++# Convert a built Arch package (or a prepared payload directory) into an
++# npack .npk for per-user installation under ~/.local.
++#
++#   tools/npk-convert --meta npk/helix/npk.json \
++#       --pkg out/helix-25.07.1-2-aarch64.pkg.tar.zst --output out/npk
++#   tools/npk-convert --meta npk/helix/npk.json \
++#       --payload /tmp/helix-stage --output out/npk
++#
++# The Arch package is only a container: .PKGINFO, .MTREE, .BUILDINFO,
++# .INSTALL and .CHANGELOG are dropped, `usr/` is flattened to the prefix
++# layout (~/.local/bin, ~/.local/share, ...), and the metadata file becomes
++# .npack/manifest.json. Dependencies are not copied: list the ones the phone
++# must provide in `runtime_requires` (or the ones this package ships in
++# `bundled_libraries`, which are left out of the manifest).
++#
++# Nothing is installed or published here; the output directory gets the .npk
++# and the publishable manifest beside it.
++set -euo pipefail
++
++ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
++NPACK=${NPACK:-npack}
++meta= pkg= payload= output=$ROOT/out/npk keep=
++
++usage() {
++  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
++  exit 2
++}
++
++while (($#)); do
++  case $1 in
++    --meta) meta=$2; shift 2 ;;
++    --pkg) pkg=$2; shift 2 ;;
++    --payload) payload=$2; shift 2 ;;
++    --output) output=$2; shift 2 ;;
++    --npack) NPACK=$2; shift 2 ;;
++    --keep) keep=$2; shift 2 ;;
++    -h|--help) usage ;;
++    *) echo "unknown argument: $1" >&2; usage ;;
++  esac
++done
++
++[[ -n $meta ]] || { echo "--meta is required" >&2; usage; }
++[[ -f $meta ]] || { echo "no metadata file: $meta" >&2; exit 1; }
++if [[ -n $pkg && -n $payload ]]; then
++  echo "give --pkg or --payload, not both" >&2; exit 1
++fi
++if [[ -z $pkg && -z $payload ]]; then
++  echo "give --pkg or --payload" >&2; exit 1
++fi
++
++for tool in jq readelf od; do
++  command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
++done
++command -v "$NPACK" >/dev/null || { echo "missing npack: $NPACK" >&2; exit 1; }
++
++name=$(jq -er '.name' "$meta")
++version=$(jq -er '.version' "$meta")
++arch=$(jq -er '.arch // "aarch64"' "$meta")
++publisher=$(jq -er '.publisher' "$meta")
++
++if [[ -n $pkg ]]; then
++  [[ -f $pkg ]] || { echo "no package: $pkg" >&2; exit 1; }
++  work=$(mktemp -d)
++  trap 'rm -rf "$work"' EXIT
++  bsdtar -xf "$pkg" -C "$work"
++  stage=$work
++else
++  [[ -d $payload ]] || { echo "no payload directory: $payload" >&2; exit 1; }
++  work=$(mktemp -d)
++  trap 'rm -rf "$work"' EXIT
++  stage=$work
++  cp -a "$payload"/. "$stage"/
++fi
++
++# Arch package metadata is not part of the payload.
++rm -f "$stage"/.PKGINFO "$stage"/.MTREE "$stage"/.BUILDINFO \
++      "$stage"/.INSTALL "$stage"/.CHANGELOG
++
++# Arch installs under usr/; a per-user npack install is prefix-relative.
++if [[ -d $stage/usr ]]; then
++  shopt -s dotglob nullglob
++  mv "$stage"/usr/* "$stage"/
++  rmdir "$stage/usr"
++  shopt -u dotglob nullglob
++fi
++
++# Rewrite Exec= in the desktop files the metadata names, so the launcher
++# finds the binary under the install prefix (~/.local/bin, or /usr/bin for a
++# system install). Arguments after the command are kept.
++while IFS=$'\t' read -r file binary; do
++  [[ -n $file ]] || continue
++  [[ -f $stage/$file ]] || { echo "no desktop file: $stage/$file" >&2; exit 1; }
++  sed -i -E "s|^Exec=[^[:space:]]+|Exec={{prefix}}/bin/$binary|" "$stage/$file"
++done < <(jq -r '(.exec_rewrite // {}) | to_entries[] | [.key, .value] | @tsv' "$meta")
++
++# Shared libraries the payload's ELF files need, minus the ones it bundles.
++mapfile -t needed < <(
++  find "$stage" -type f -print0 |
++    while IFS= read -r -d '' file; do
++      if head -c4 "$file" | od -An -tx1 | grep -q '7f 45 4c 46'; then
++        readelf -d "$file" 2>/dev/null |
++          sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
++      fi
++    done | sort -u
++)
++mapfile -t bundled < <(jq -r '.bundled_libraries[]?' "$meta")
++requires=()
++for soname in "${needed[@]}"; do
++  [[ -n $soname ]] || continue
++  skip=0
++  for ex in "${bundled[@]}"; do
++    [[ $soname == "$ex" ]] && skip=1
++  done
++  ((skip)) || requires+=("$soname")
++done
++mapfile -t extra < <(jq -r '.runtime_requires[]?' "$meta")
++requires+=("${extra[@]}")
++runtime_json=$(printf '%s\n' "${requires[@]}" | grep -v '^$' | jq -R . | jq -s . || true)
++
++mkdir -p "$stage/.npack"
++artifact="$name-$version-linux-$arch.npk"
++jq -n \
++  --arg publisher "$publisher" \
++  --arg name "$name" \
++  --arg version "$version" \
++  --arg arch "$arch" \
++  --arg artifact "$artifact" \
++  --arg summary "$(jq -r '.summary // ""' "$meta")" \
++  --arg description "$(jq -r '.description // ""' "$meta")" \
++  --arg homepage "$(jq -r '.homepage // ""' "$meta")" \
++  --arg license "$(jq -r '.license // ""' "$meta")" \
++  --arg icon "$(jq -r '.icon // ""' "$meta")" \
++  --arg desktop "$(jq -r '.desktop_file // ""' "$meta")" \
++  --argjson categories "$(jq -c '.categories // []' "$meta")" \
++  --argjson runtime "$runtime_json" \
++  --argjson post "$(jq -c '.post_install // []' "$meta")" \
++  '{
++    publisher: $publisher,
++    name: $name,
++    version: $version,
++    artifact: $artifact,
++    sha256: "",
++    os: "linux",
++    arch: $arch,
++    format: "npk",
++    dependencies: [],
++    conflicts: [],
++    runtime_requires: $runtime,
++    provides: [],
++    post_install: $post,
++    app: ({
++      summary: $summary,
++      description: $description,
++      homepage: $homepage,
++      license: $license,
++      categories: $categories
++    }
++    + (if $icon != "" then {icon: $icon} else {} end)
++    + (if $desktop != "" then {desktop_file: $desktop} else {} end))
++  }' > "$stage/.npack/manifest.json"
++
++templates=$(jq -r '.templates[]?' "$meta")
++if [[ -n $templates ]]; then
++  printf '%s\n' "$templates" > "$stage/.npack/templates.txt"
++fi
++
++mkdir -p "$output"
++"$NPACK" pack "$stage" --output "$output/$artifact"
++sha=$(sha256sum "$output/$artifact" | cut -d' ' -f1)
++jq --arg sha "$sha" '.sha256 = $sha' "$stage/.npack/manifest.json" \
++  > "$output/$name.manifest.json"
++
++if [[ -n $keep ]]; then
++  rm -rf "$keep"
++  cp -a "$stage" "$keep"
++fi
++
++echo "package:  $output/$artifact"
++echo "manifest: $output/$name.manifest.json"
++echo "sha256:   $sha"
++echo "requires: $(jq -r '.runtime_requires | join(" ")' "$output/$name.manifest.json")"
+-- 
+2.56.0
+
