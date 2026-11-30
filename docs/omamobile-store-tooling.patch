@@ -1,7 +1,7 @@
 From 67d9ef251f0154fd37c4ee2df6abc1b81e3cad2a Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:18:36 +1100
-Subject: [PATCH 1/3] npk: add the .npk pipeline and the helix seed package
+Subject: [PATCH 1/4] npk: add the .npk pipeline and the helix seed package
 
 tools/npk-convert turns a built Arch package (or a prepared payload)
 into a prefix-relative .npk: it drops Arch metadata, flattens usr/,
@@ -486,7 +486,7 @@ index 0000000..23900fa
 From dd58781620214b1d2311dba10aa3fb339edfc34d Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:33:47 +1100
-Subject: [PATCH 2/3] npk: add the store and its npackd bridge
+Subject: [PATCH 2/4] npk: add the store and its npackd bridge
 
 The QML store browses the signed catalogue, installs per user under
 ~/.local, removes apps and checks for updates. tools/npack-rpc keeps the
@@ -2289,7 +2289,7 @@ index 0000000..513ad38
 From 4b3c3c4240f3c28b0e89c7442c5e84439ae420a9 Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:46:30 +1100
-Subject: [PATCH 3/3] npk store: attach the key handler to an Item, not the
+Subject: [PATCH 3/4] npk store: attach the key handler to an Item, not the
  PanelWindow
 
 Quickshell warned that Keys cannot attach to a PanelWindow (it is not an
@@ -2335,6 +2335,118 @@ index 2bf3143..655c52f 100644
        Rectangle {
          Layout.fillWidth: true
          height: 64
+-- 
+2.56.0
+
+
+From ca7d26734afad6a2a05d7b39ba5b884a4f0e1f84 Mon Sep 17 00:00:00 2001
+From: npack review <review@npack.invalid>
+Date: Mon, 30 Nov 2026 22:16:26 +1100
+Subject: [PATCH 4/4] npk: tag the seed with the omamobile platform and filter
+ the store
+
+npk-convert writes a package's platforms into the manifest, which npack
+signs as repeatable platform tags. Helix and the store declare
+['omamobile'], and the store passes platform: 'omamobile' on every Search
+and ListCategories, so packages that never claimed Omamobile do not
+appear in it.
+---
+ npk/README.md                            | 4 ++++
+ npk/helix/npk.json                       | 1 +
+ npk/omamobile-store/npk.json             | 1 +
+ packages/omamobile-store/store/shell.qml | 5 ++++-
+ tools/npk-convert                        | 2 ++
+ 5 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/npk/README.md b/npk/README.md
+index bf34142..1ddb96b 100644
+--- a/npk/README.md
++++ b/npk/README.md
+@@ -70,6 +70,10 @@ npack install out/npk/<app>-<version>-linux-aarch64.npk --user
+ - A thin package declares host libraries in `runtime_requires`; a hybrid one
+   bundles what the phone lacks in `lib/` and lists those sonames in
+   `bundled_libraries`.
++- `platforms` names the systems a package is built for (the seed uses
++  `["omamobile"]`). npack signs them as repeatable `platform` tags, and a
++  store limits itself with `Search { "platform": "omamobile" }`
++  (`npack search --platform omamobile`).
+ - GTK apps with GSettings need the `compile-schemas` post-install action; a
+   MIME database needs `update-mime-database`.
+ 
+diff --git a/npk/helix/npk.json b/npk/helix/npk.json
+index db4615b..8c4ae6b 100644
+--- a/npk/helix/npk.json
++++ b/npk/helix/npk.json
+@@ -8,6 +8,7 @@
+   "homepage": "https://helix-editor.com",
+   "license": "MPL-2.0",
+   "categories": ["Development", "Editor"],
++  "platforms": ["omamobile"],
+   "icon": "share/icons/hicolor/256x256/apps/helix.png",
+   "desktop_file": "share/applications/helix.desktop",
+   "templates": [
+diff --git a/npk/omamobile-store/npk.json b/npk/omamobile-store/npk.json
+index 9f1e70e..06eacb6 100644
+--- a/npk/omamobile-store/npk.json
++++ b/npk/omamobile-store/npk.json
+@@ -8,6 +8,7 @@
+   "homepage": "https://omamobile.org",
+   "license": "MIT",
+   "categories": ["System", "Utilities"],
++  "platforms": ["omamobile"],
+   "icon": "share/icons/hicolor/scalable/apps/io.npack.Store.svg",
+   "desktop_file": "share/applications/io.npack.Store.desktop",
+   "templates": [
+diff --git a/packages/omamobile-store/store/shell.qml b/packages/omamobile-store/store/shell.qml
+index 655c52f..9955a7a 100644
+--- a/packages/omamobile-store/store/shell.qml
++++ b/packages/omamobile-store/store/shell.qml
+@@ -69,6 +69,7 @@ ShellRoot {
+         relay: window.relays,
+         include_untrusted: true,
+         host_only: true,
++        platform: "omamobile",
+         category: window.category !== "" ? window.category : undefined,
+         sort: "recent",
+         limit: 96
+@@ -76,7 +77,8 @@ ShellRoot {
+       categoriesRpc.call("ListCategories", {
+         relay: window.relays,
+         include_untrusted: true,
+-        host_only: true
++        host_only: true,
++        platform: "omamobile"
+       })
+       window.loadInstalled()
+       window.checkUpdates()
+@@ -224,6 +226,7 @@ ShellRoot {
+           relay: window.relays,
+           include_untrusted: true,
+           host_only: true,
++          platform: "omamobile",
+           category: window.category !== "" ? window.category : undefined,
+           sort: "recent",
+           limit: 96
+diff --git a/tools/npk-convert b/tools/npk-convert
+index 23900fa..7a5ee30 100755
+--- a/tools/npk-convert
++++ b/tools/npk-convert
+@@ -134,6 +134,7 @@ jq -n \
+   --arg icon "$(jq -r '.icon // ""' "$meta")" \
+   --arg desktop "$(jq -r '.desktop_file // ""' "$meta")" \
+   --argjson categories "$(jq -c '.categories // []' "$meta")" \
++  --argjson platforms "$(jq -c '.platforms // []' "$meta")" \
+   --argjson runtime "$runtime_json" \
+   --argjson post "$(jq -c '.post_install // []' "$meta")" \
+   '{
+@@ -145,6 +146,7 @@ jq -n \
+     os: "linux",
+     arch: $arch,
+     format: "npk",
++    platforms: $platforms,
+     dependencies: [],
+     conflicts: [],
+     runtime_requires: $runtime,
 -- 
 2.56.0
 
