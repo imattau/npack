@@ -72,7 +72,15 @@ bottom). Search for the function names below instead of reading top to bottom.
 Other repository parts: `docs/` (protocol, roadmap, user guide, `npack.1`),
 `packaging/` (`io.npack.policy`, `npackd-system.service`, and `packaging/nix/`:
 `lib.nix`, `flake.nix`, `npack-nix-pin`, example recipe), `.github/workflows/`
-(`ci.yml`, `release.yml`, `publish-linux-packages.yml`).
+(`ci.yml`, `release.yml`, `publish-linux-packages.yml`). The repository root
+also holds the **web store**, a separate Vite/React/TypeScript app (`src/`,
+`index.html`, `public/`, `.nsite/config.json`, `docs/store.md`); it never
+imports the Rust crates and the Rust workspace ignores it. Its data layer,
+`src/lib/npack/`, parses `kind:9900`/`9901` events, pages relay queries, merges
+downloads into a cached catalogue by event id, and verifies icon hashes and
+NIP-05 names. It is read-only: no installation or artifact execution. Keep the
+v1 checks in `src/lib/npack/parse.ts` in step with `release_event_is_v1` /
+`revocation_event_is_v1` when the protocol changes.
 
 ## Artifact kinds and Nix recipes
 
