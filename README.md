@@ -41,7 +41,7 @@ See:
 - [Package protocol v1](docs/package-protocol-v1.md)
 - [Event fixtures](docs/package-event-fixtures.md)
 - [Release-key notes](docs/release-key-model.md)
-- [GitHub Actions release workflow](docs/github-actions.md)
+- [GitHub Actions workflows: releases and the ngit mirror](docs/github-actions.md)
 - [Development roadmap](docs/roadmap.md)
 
 ## Build
@@ -255,7 +255,9 @@ runtime requirements, generates SHA-256 and SPDX metadata, creates a GitHub
 provenance attestation, and publishes the artifact and Nostr events when the
 protected release environment is configured.
 
-Required repository configuration is documented in
+The `Pull from ngit` workflow hourly merges anything new in the repository's
+ngit mirror into this branch through a pull request. Only reading is automated;
+publishing to ngit still needs a maintainer key (`git push nostr master`). See
 [docs/github-actions.md](docs/github-actions.md).
 
 ## License

@@ -71,3 +71,33 @@ The workflow is intentionally a reference implementation rather than a
 protocol dependency. Other builders may produce the same `.npk`, manifest,
 and event shape from GitLab, Forgejo, a local build, or a reproducible-build
 service.
+
+## Pulling from the ngit mirror
+
+`.github/workflows/ngit-pull.yml` runs hourly and on demand. It fetches the
+repository's GRASP-hosted copy at
+`https://relay.ngit.dev/npub1khf5amw8mrupe649a5mhkk3d2d8wjj06urz6kwawpftk4f68tjlstdmd3q/npack.git`
+and, if that has commits the default branch does not, merges them on the
+`ngit-pull` branch, opens a pull request and merges it with a merge commit.
+A conflicting merge fails the run without pushing anything; resolve it locally:
+
+```bash
+git fetch https://relay.ngit.dev/npub1khf5amw8mrupe649a5mhkk3d2d8wjj06urz6kwawpftk4f68tjlstdmd3q/npack.git master
+git merge FETCH_HEAD
+```
+
+There is nothing to configure and no secret: the mirror is a plain git server,
+so reading it needs no key and no `ngit` install. Set the repository variable
+`NGIT_REPOSITORY_URL` if the repository moves. If branch protection blocks the
+bot's merge, the pull request stays open for a maintainer.
+
+The other direction stays deliberate, because publishing signed state needs a
+maintainer key: with a `nostr` remote in your checkout, `git push nostr master`
+sends your commits to ngit.
+
+## Limits worth knowing
+
+- Scheduled runs are best effort and GitHub disables them after 60 days
+  without repository activity.
+- Only the default branch is merged; other branches on ngit are fetched but
+  not mirrored.
