@@ -280,8 +280,17 @@ The important fields are:
 | `os`, `arch` | Compatibility target, such as `linux` and `x86_64`, or `any`. |
 | `runtime_requires` | Host capabilities needed by the package, such as ELF libraries. |
 | `provides` | Capabilities supplied to other packages. |
-| `post_install` | Declarative, capability-gated installation actions. |
+| `post_install` | Declarative installation actions (see below). |
 | `app` | Optional desktop-store metadata: `summary`, `description`, `homepage`, `license`, `categories`, `icon`, `screenshots`, `desktop_file`, `release_date`, `release_notes`, `support_url`. See [AppStream metadata](#appstream-metadata) below. |
+
+`post_install` actions are `create-directory`, `compile-schemas` (runs
+`glib-compile-schemas` on a prefix-relative schema directory),
+`update-mime-database` (runs `update-mime-database` on a prefix-relative MIME
+directory) and `register-service`. The first three only write under the
+install prefix; `register-service` additionally needs the `service-manager`
+capability. A failing tool fails the install and rolls back. The compiled
+schema and MIME caches are shared, so they are not recorded as package-owned
+files and are left in place when the package is removed.
 
 Packages may also set `app.install_inputs` to an array of install-time input
 descriptors. Each has an identifier, a namespaced `value_type`, `required`,

@@ -116,6 +116,11 @@ Unknown tags are ignored for forward compatibility. Required singleton tags
 must not be duplicated. Malformed dependency or post-install tags invalidate
 the release.
 
+Known post-install actions are `create-directory`, `compile-schemas`,
+`update-mime-database` and `register-service`. The first three are
+package-local; `register-service` is capability-gated. A client refuses an
+action it does not implement rather than silently skipping it.
+
 Install-input descriptors are signed release metadata. Each descriptor has
 `id`, a namespaced `value_type`, `required`, `sensitive`, optional
 `description`, and an opaque JSON `constraints` value. The type namespace is

@@ -183,7 +183,8 @@ builds them in one scope. Workflow and trust notes: `docs/using-npack.md`
 - Runtime capability requirements are matched against installed package provides or host OS/architecture and standard shared-library capabilities; symbol-version and richer system capability providers are future work.
 - Remote release selection must filter os and arch tags against the current host, accepting any as a wildcard.
 - Runtime capabilities may be exact names or semver constraints matched against name@version provisions.
-- Post-install hooks are declarative and signed; create-directory is package-local, while register-service is explicitly capability-gated.
+- Post-install hooks are declarative and signed; create-directory, compile-schemas and update-mime-database are package-local, while register-service is explicitly capability-gated.
+- compile-schemas and update-mime-database run glib-compile-schemas / update-mime-database on a prefix-relative directory. The compiled cache is shared, so it is not recorded as a package-owned file and stays on removal.
 - register-service is approved by the service-manager capability and installs a system or user systemd unit without enabling or starting it.
 - `npack resolve` performs the same relay discovery, trust/semver/os-arch filtering, revocation check, and NIP-94 verification as `npack update`, but stops before downloading the artifact or installing anything, printing the resolved metadata as JSON for declarative package managers (e.g. Nix) to consume. `--recursive` walks and resolves the full declared dependency closure in one call, printing a JSON array instead of a single object.
 - `npack update --check` reports available updates for one or all installed packages without downloading or installing anything, the `apt update` counterpart to `update`'s `apt upgrade`. `install-ref` is a compatibility alias for `update` kept for older scripts.

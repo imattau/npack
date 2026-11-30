@@ -31,7 +31,11 @@ const REVOCATION_KIND: u16 = 9901;
 const PROTOCOL_VERSION: &str = "1";
 const NETWORK_TIMEOUT_SECS: u64 = 15;
 
-type ServiceBackup = (PathBuf, Option<(Vec<u8>, fs::Permissions)>);
+/// A file a post-install action may replace or create: the previous contents
+/// when it existed, or `None` when the action created it (so rollback removes
+/// it). Used for systemd units and for the caches `compile-schemas` and
+/// `update-mime-database` write.
+type FileBackup = (PathBuf, Option<(Vec<u8>, fs::Permissions)>);
 
 /// A stderr status line that animates when stderr is a terminal and falls
 /// back to today's plain `eprint!`/`eprintln!` pair otherwise, so piped
@@ -10374,7 +10378,7 @@ fn run_post_install(
     validate_post_install_actions(actions, allowed_capabilities)?;
     let mut created = Vec::new();
     let mut created_directories = Vec::new();
-    let mut service_backups: Vec<ServiceBackup> = Vec::new();
+    let mut file_backups: Vec<FileBackup> = Vec::new();
     for action in actions {
         let result = (|| -> Result<()> {
             match action.action.as_str() {
@@ -10384,6 +10388,23 @@ fn run_post_install(
                         fs::create_dir_all(&destination)?;
                         created_directories.push(destination);
                     }
+                }
+                "compile-schemas" | "update-mime-database" => {
+                    let directory = prefix.join(&action.path);
+                    let (program, cache_name) = if action.action == "compile-schemas" {
+                        ("glib-compile-schemas", "gschemas.compiled")
+                    } else {
+                        ("update-mime-database", "mime.cache")
+                    };
+                    let cache = directory.join(cache_name);
+                    // Record the cache before running the tool so a failure
+                    // halfway through restores (or removes) it too. It is a
+                    // shared cache, not a package-owned file, so it is not
+                    // added to `created`: uninstalling the package leaves the
+                    // cache for the other packages that read it.
+                    let backup = backup_post_install_file(&cache)?;
+                    file_backups.push((cache, backup));
+                    run_post_install_tool(program, &directory)?;
                 }
                 "register-service" => {
                     let source = prefix.join(&action.path);
@@ -10401,19 +10422,9 @@ fn run_post_install(
                     }
                     .join(source.file_name().context("service path has no filename")?);
                     fs::create_dir_all(destination.parent().unwrap())?;
-                    let backup = match fs::symlink_metadata(&destination) {
-                        Ok(metadata) if metadata.file_type().is_file() => {
-                            Some((fs::read(&destination)?, metadata.permissions()))
-                        }
-                        Ok(_) => bail!(
-                            "service destination is not a regular file: {}",
-                            destination.display()
-                        ),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                        Err(error) => return Err(error.into()),
-                    };
+                    file_backups
+                        .push((destination.clone(), backup_post_install_file(&destination)?));
                     atomic_copy_service(&source, &destination)?;
-                    service_backups.push((destination.clone(), backup));
                     created.push(destination);
                 }
                 _ => bail!("unsupported post-install action: {}", action.action),
@@ -10421,11 +10432,44 @@ fn run_post_install(
             Ok(())
         })();
         if let Err(error) = result {
-            rollback_post_install(&created, &created_directories, &service_backups)?;
+            rollback_post_install(&created, &created_directories, &file_backups)?;
             return Err(error);
         }
     }
     Ok(created)
+}
+
+/// Reads a file a post-install action may replace. `None` means it did not
+/// exist, so rollback removes whatever the action wrote.
+fn backup_post_install_file(path: &Path) -> Result<Option<(Vec<u8>, fs::Permissions)>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            Ok(Some((fs::read(path)?, metadata.permissions())))
+        }
+        Ok(_) => bail!(
+            "post-install path is not a regular file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn run_post_install_tool(program: &str, directory: &Path) -> Result<()> {
+    if !directory.is_dir() {
+        bail!(
+            "{program} directory does not exist: {}",
+            directory.display()
+        );
+    }
+    let status = std::process::Command::new(program)
+        .arg(directory)
+        .status()
+        .with_context(|| format!("running {program} (is it installed?)"))?;
+    if !status.success() {
+        bail!("{program} failed for {}: {status}", directory.display());
+    }
+    Ok(())
 }
 
 fn atomic_copy_service(source: &Path, destination: &Path) -> Result<()> {
@@ -10449,17 +10493,24 @@ fn atomic_copy_service(source: &Path, destination: &Path) -> Result<()> {
 fn rollback_post_install(
     created: &[PathBuf],
     created_directories: &[PathBuf],
-    service_backups: &[ServiceBackup],
+    file_backups: &[FileBackup],
 ) -> Result<()> {
     for path in created.iter().rev() {
         if path.exists() || fs::symlink_metadata(path).is_ok() {
             fs::remove_file(path)?;
         }
     }
-    for (path, backup) in service_backups.iter().rev() {
-        if let Some((contents, permissions)) = backup {
-            fs::write(path, contents)?;
-            fs::set_permissions(path, permissions.clone())?;
+    for (path, backup) in file_backups.iter().rev() {
+        match backup {
+            Some((contents, permissions)) => {
+                fs::write(path, contents)?;
+                fs::set_permissions(path, permissions.clone())?;
+            }
+            None => {
+                if path.exists() || fs::symlink_metadata(path).is_ok() {
+                    fs::remove_file(path)?;
+                }
+            }
         }
     }
     for directory in created_directories.iter().rev() {
@@ -10478,21 +10529,21 @@ fn validate_post_install_actions(
     allowed_capabilities: &[String],
 ) -> Result<()> {
     for action in actions {
-        let capability = if action.action == "create-directory" {
-            "filesystem:install-prefix"
-        } else if action.action == "register-service" {
-            "service-manager"
-        } else {
-            action.action.as_str()
+        let capability = match action.action.as_str() {
+            // Package-local actions write only under the install prefix.
+            "create-directory" | "compile-schemas" | "update-mime-database" => None,
+            "register-service" => Some("service-manager"),
+            other => bail!("unsupported post-install action: {other}"),
         };
-        if action.action != "create-directory"
+        if let Some(capability) = capability
             && !allowed_capabilities
                 .iter()
                 .any(|allowed| allowed == capability)
         {
             bail!("post-install action requires capability: {capability}");
         }
-        if action.path.is_absolute()
+        if action.path.as_os_str().is_empty()
+            || action.path.is_absolute()
             || action
                 .path
                 .components()
@@ -10508,9 +10559,6 @@ fn validate_post_install_actions(
                 != Some("service")
         {
             bail!("register-service requires a .service file");
-        }
-        if action.action != "create-directory" && action.action != "register-service" {
-            bail!("unsupported post-install action: {}", action.action);
         }
     }
     Ok(())
@@ -14405,6 +14453,117 @@ mod tests {
 
         assert_eq!(fs::read(&service)?, b"old service");
         assert!(!created_directory.exists());
+        Ok(())
+    }
+
+    fn tool_available(program: &str) -> bool {
+        std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    #[test]
+    fn post_install_cache_actions_are_scoped() -> Result<()> {
+        let dir = tempdir()?;
+        for path in ["../escape", ""] {
+            let error = run_post_install(
+                &[PostInstallAction {
+                    action: "compile-schemas".into(),
+                    path: path.into(),
+                }],
+                dir.path(),
+                true,
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("unsafe post-install path"));
+        }
+        let error = run_post_install(
+            &[PostInstallAction {
+                action: "run-anything".into(),
+                path: "share".into(),
+            }],
+            dir.path(),
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported post-install action")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_install_cache_actions_run_their_tools() -> Result<()> {
+        if !tool_available("glib-compile-schemas") || !tool_available("update-mime-database") {
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let schemas = dir.path().join("share/glib-2.0/schemas");
+        fs::create_dir_all(&schemas)?;
+        fs::write(
+            schemas.join("io.npack.Test.gschema.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="io.npack.Test" path="/io/npack/Test/">
+    <key name="enabled" type="b">
+      <default>true</default>
+    </key>
+  </schema>
+</schemalist>
+"#,
+        )?;
+        let files = run_post_install(
+            &[PostInstallAction {
+                action: "compile-schemas".into(),
+                path: "share/glib-2.0/schemas".into(),
+            }],
+            dir.path(),
+            true,
+            &[],
+        )?;
+        // The compiled cache is shared, so it is not a package-owned file.
+        assert!(files.is_empty());
+        assert!(schemas.join("gschemas.compiled").is_file());
+
+        let mime = dir.path().join("share/mime");
+        fs::create_dir_all(mime.join("packages"))?;
+        fs::write(
+            mime.join("packages/io.npack.Test.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-npack-test">
+    <comment>npack test</comment>
+    <glob pattern="*.npktest"/>
+  </mime-type>
+</mime-info>
+"#,
+        )?;
+        let files = run_post_install(
+            &[PostInstallAction {
+                action: "update-mime-database".into(),
+                path: "share/mime".into(),
+            }],
+            dir.path(),
+            true,
+            &[],
+        )?;
+        assert!(files.is_empty());
+        assert!(mime.join("mime.cache").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_removes_a_cache_that_did_not_exist() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = dir.path().join("gschemas.compiled");
+        fs::write(&cache, b"partial")?;
+        rollback_post_install(&[], &[], &[(cache.clone(), None)])?;
+        assert!(!cache.exists());
         Ok(())
     }
 
