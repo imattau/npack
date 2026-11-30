@@ -173,6 +173,14 @@ entries after uninstall. Regenerating on removal is a small future addition.
 - **Independence:** app updates are npack's own; the shell shows them
   separately from `omarchy update`.
 
+**Implemented** in the tooling patch: `packages/omamobile-store/store/`
+(root, pages, card, theme, RPC wrapper), `tools/npack-rpc`, the launcher
+wrapper, desktop entry, icon and `npk/omamobile-store/`. `qmllint` is clean;
+the `.npk` builds and installs per user, expands the desktop `Exec=`, and the
+bundled helper answers `GetConfig` from a live daemon. A full UI run needs a
+Wayland compositor with layer-shell; the host here has one, but the store is a
+full-screen layer, so the runtime check belongs on the phone.
+
 ---
 
 ## 7. Trust and security
@@ -205,7 +213,7 @@ entries after uninstall. Regenerating on removal is a small future addition.
 | --- | --- | --- | --- |
 | 0 | `helix.npk` end-to-end | **x86_64 validated**: installs, expands `{{prefix}}`, runs, verifies, removes. aarch64 recipe ready; needs Docker/qemu or an arm64 runner. | 1–2 days |
 | 1 | `npk-convert` + cache actions + feathernotes/loupe/gnome-clocks | All launch from the launcher with icons | 4–6 days |
-| 2 | `npack-rpc` + QML store MVP | Touch-only install of a seed app | 2–4 weeks |
+| 2 | `npack-rpc` + QML store MVP | **Implemented**: `qmllint` clean, `.npk` builds and installs, helper talks to npackd. Touch-only install to be verified on the phone. | 2–4 weeks |
 | 3 | `omamobile-store.npk` + bootstrap + self-update | Store updates itself | 2–3 days |
 | 4 | Shell integration, trust UI, docs | App updates visible without `omarchy update` | ~1 week |
 

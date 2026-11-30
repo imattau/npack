@@ -1,7 +1,7 @@
 From 67d9ef251f0154fd37c4ee2df6abc1b81e3cad2a Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:18:36 +1100
-Subject: [PATCH] npk: add the .npk pipeline and the helix seed package
+Subject: [PATCH 1/2] npk: add the .npk pipeline and the helix seed package
 
 tools/npk-convert turns a built Arch package (or a prepared payload)
 into a prefix-relative .npk: it drops Arch metadata, flattens usr/,
@@ -479,6 +479,1809 @@ index 0000000..23900fa
 +echo "manifest: $output/$name.manifest.json"
 +echo "sha256:   $sha"
 +echo "requires: $(jq -r '.runtime_requires | join(" ")' "$output/$name.manifest.json")"
+-- 
+2.56.0
+
+
+From dd58781620214b1d2311dba10aa3fb339edfc34d Mon Sep 17 00:00:00 2001
+From: npack review <review@npack.invalid>
+Date: Mon, 30 Nov 2026 21:33:47 +1100
+Subject: [PATCH 2/2] npk: add the store and its npackd bridge
+
+The QML store browses the signed catalogue, installs per user under
+~/.local, removes apps and checks for updates. tools/npack-rpc keeps the
+Unix-socket JSON-RPC out of QML, one request per call.
+
+The store is packaged as an .npk from the start; its test/all runs
+qmllint over the QML and checks the helper parses.
+---
+ npk/README.md                                 |  12 +
+ npk/omamobile-store/build-local.sh            |  23 +
+ npk/omamobile-store/npk.json                  |  28 +
+ .../applications/io.npack.Store.desktop       |  12 +
+ packages/omamobile-store/bin/omamobile-store  |  31 +
+ .../omamobile-store/icons/io.npack.Store.svg  |   6 +
+ packages/omamobile-store/install              |  21 +
+ packages/omamobile-store/store/AppCard.qml    |  82 +++
+ packages/omamobile-store/store/BrowsePage.qml | 137 +++++
+ .../omamobile-store/store/InstalledPage.qml   | 101 ++++
+ .../omamobile-store/store/PackagePage.qml     | 192 +++++++
+ packages/omamobile-store/store/Rpc.qml        |  50 ++
+ .../omamobile-store/store/SettingsPage.qml    | 110 ++++
+ .../omamobile-store/store/StoreButton.qml     |  33 ++
+ packages/omamobile-store/store/Theme.js       |  17 +
+ .../omamobile-store/store/UpdatesPage.qml     | 111 ++++
+ packages/omamobile-store/store/shell.qml      | 542 ++++++++++++++++++
+ packages/omamobile-store/test/all             |  20 +
+ packages/omamobile-store/version              |   1 +
+ tools/npack-rpc                               |  95 +++
+ 20 files changed, 1624 insertions(+)
+ create mode 100755 npk/omamobile-store/build-local.sh
+ create mode 100644 npk/omamobile-store/npk.json
+ create mode 100644 packages/omamobile-store/applications/io.npack.Store.desktop
+ create mode 100755 packages/omamobile-store/bin/omamobile-store
+ create mode 100644 packages/omamobile-store/icons/io.npack.Store.svg
+ create mode 100755 packages/omamobile-store/install
+ create mode 100644 packages/omamobile-store/store/AppCard.qml
+ create mode 100644 packages/omamobile-store/store/BrowsePage.qml
+ create mode 100644 packages/omamobile-store/store/InstalledPage.qml
+ create mode 100644 packages/omamobile-store/store/PackagePage.qml
+ create mode 100644 packages/omamobile-store/store/Rpc.qml
+ create mode 100644 packages/omamobile-store/store/SettingsPage.qml
+ create mode 100644 packages/omamobile-store/store/StoreButton.qml
+ create mode 100644 packages/omamobile-store/store/Theme.js
+ create mode 100644 packages/omamobile-store/store/UpdatesPage.qml
+ create mode 100644 packages/omamobile-store/store/shell.qml
+ create mode 100755 packages/omamobile-store/test/all
+ create mode 100644 packages/omamobile-store/version
+ create mode 100755 tools/npack-rpc
+
+diff --git a/npk/README.md b/npk/README.md
+index 5849cef..bf34142 100644
+--- a/npk/README.md
++++ b/npk/README.md
+@@ -72,3 +72,15 @@ npack install out/npk/<app>-<version>-linux-aarch64.npk --user
+   `bundled_libraries`.
+ - GTK apps with GSettings need the `compile-schemas` post-install action; a
+   MIME database needs `update-mime-database`.
++
++## The store
++
++`packages/omamobile-store` is the QML store and `tools/npack-rpc` is its
++JSON-RPC bridge to npackd. The store is an `.npk` from the start:
++
++```sh
++NPACK=/path/to/npack npk/omamobile-store/build-local.sh
++npack install out/npk/omamobile-store-<version>-linux-aarch64.npk --user
++```
++
++Its `test/all` runs `qmllint` over the QML and checks the helper parses.
+diff --git a/npk/omamobile-store/build-local.sh b/npk/omamobile-store/build-local.sh
+new file mode 100755
+index 0000000..7d8d25c
+--- /dev/null
++++ b/npk/omamobile-store/build-local.sh
+@@ -0,0 +1,23 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++# Stage and pack the npack store. There is nothing to compile: the QML is
++# interpreted by Quickshell, so this works on any architecture.
++#
++#   NPACK=/path/to/npack npk/omamobile-store/build-local.sh
++set -euo pipefail
++
++ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
++STAGE=$ROOT/out/npk/omamobile-store-stage
++ARCH=${ARCH:-$(uname -m)}
++
++rm -rf "$STAGE"
++"$ROOT/packages/omamobile-store/install" "$STAGE"
++
++META=$ROOT/npk/omamobile-store/npk.json
++if [[ $ARCH != aarch64 ]]; then
++  META=$ROOT/out/npk/omamobile-store-$ARCH.json
++  jq --arg arch "$ARCH" '.arch = $arch' "$ROOT/npk/omamobile-store/npk.json" > "$META"
++fi
++
++NPACK=${NPACK:-npack} "$ROOT/tools/npk-convert" \
++  --meta "$META" --payload "$STAGE" --output "$ROOT/out/npk" --npack "${NPACK:-npack}"
+diff --git a/npk/omamobile-store/npk.json b/npk/omamobile-store/npk.json
+new file mode 100644
+index 0000000..9f1e70e
+--- /dev/null
++++ b/npk/omamobile-store/npk.json
+@@ -0,0 +1,28 @@
++{
++  "publisher": "1111111111111111111111111111111111111111111111111111111111111111",
++  "name": "omamobile-store",
++  "version": "0.1.0",
++  "arch": "aarch64",
++  "summary": "Install and update npack apps",
++  "description": "The npack app store for Omamobile: browse the signed catalogue, install apps for the current user under ~/.local, remove them, and check for updates. Apps are distributed by npack, not pacman.",
++  "homepage": "https://omamobile.org",
++  "license": "MIT",
++  "categories": ["System", "Utilities"],
++  "icon": "share/icons/hicolor/scalable/apps/io.npack.Store.svg",
++  "desktop_file": "share/applications/io.npack.Store.desktop",
++  "templates": [
++    "share/applications/io.npack.Store.desktop"
++  ],
++  "exec_rewrite": {
++    "share/applications/io.npack.Store.desktop": "omamobile-store"
++  },
++  "runtime_requires": [
++    "libQt6Core.so.6",
++    "libQt6Qml.so.6",
++    "libQt6Quick.so.6",
++    "libQt6QuickLayouts.so.6",
++    "libQt6QuickControls2.so.6"
++  ],
++  "bundled_libraries": [],
++  "post_install": []
++}
+diff --git a/packages/omamobile-store/applications/io.npack.Store.desktop b/packages/omamobile-store/applications/io.npack.Store.desktop
+new file mode 100644
+index 0000000..0ed99da
+--- /dev/null
++++ b/packages/omamobile-store/applications/io.npack.Store.desktop
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: MIT
++[Desktop Entry]
++Type=Application
++Name=Store
++GenericName=App Store
++Comment=Install and update npack apps
++Exec={{prefix}}/bin/omamobile-store
++Icon=io.npack.Store
++Terminal=false
++Categories=System;PackageManager;
++Keywords=npack;apps;store;install;update;
++StartupNotify=true
+diff --git a/packages/omamobile-store/bin/omamobile-store b/packages/omamobile-store/bin/omamobile-store
+new file mode 100755
+index 0000000..90d9306
+--- /dev/null
++++ b/packages/omamobile-store/bin/omamobile-store
+@@ -0,0 +1,31 @@
++#!/bin/sh
++# SPDX-License-Identifier: MIT
++# Launch the npack store for this user. Installed under ~/.local by npack, so
++# the prefix comes from this script's own path rather than a fixed /usr.
++set -eu
++
++self=$(readlink -f "$0")
++here=$(dirname "$self")
++prefix=$(dirname "$here")
++root="$prefix/share/omamobile-store"
++rpc="$prefix/lib/omamobile-store/npack-rpc"
++
++command -v quickshell >/dev/null 2>&1 || {
++  echo "omamobile-store: quickshell is not installed" >&2
++  exit 1
++}
++command -v python3 >/dev/null 2>&1 || {
++  echo "omamobile-store: python3 is not installed" >&2
++  exit 1
++}
++
++socket=${NPACKD_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/npackd.sock}
++if [ ! -S "$socket" ]; then
++  echo "omamobile-store: npackd is not running (no $socket)" >&2
++  echo "start it with: systemctl --user start npackd" >&2
++  exit 1
++fi
++
++export NPACK_RPC="$rpc"
++export NPACKD_SOCKET="$socket"
++exec quickshell -p "$root/shell.qml" "$@"
+diff --git a/packages/omamobile-store/icons/io.npack.Store.svg b/packages/omamobile-store/icons/io.npack.Store.svg
+new file mode 100644
+index 0000000..30f5dcc
+--- /dev/null
++++ b/packages/omamobile-store/icons/io.npack.Store.svg
+@@ -0,0 +1,6 @@
++<!-- SPDX-License-Identifier: MIT -->
++<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
++  <rect x="8" y="8" width="240" height="240" rx="52" fill="#181a20"/>
++  <path d="M128 52 196 88v80l-68 36-68-36V88z" fill="none" stroke="#7aa2f7" stroke-width="10" stroke-linejoin="round"/>
++  <path d="M60 88l68 36 68-36M128 124v80" fill="none" stroke="#7aa2f7" stroke-width="10" stroke-linejoin="round"/>
++</svg>
+diff --git a/packages/omamobile-store/install b/packages/omamobile-store/install
+new file mode 100755
+index 0000000..330c69a
+--- /dev/null
++++ b/packages/omamobile-store/install
+@@ -0,0 +1,21 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++# Stage the store into a per-user prefix layout (bin/, share/, lib/) for
++# npk-convert. Never activates anything.
++set -euo pipefail
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
++destination=${1:?Usage: ./install DESTDIR}
++[[ $destination == /* && $destination != "/" ]] || {
++  echo "Use an absolute staging directory" >&2
++  exit 1
++}
++
++install -Dm755 bin/omamobile-store "$destination/bin/omamobile-store"
++install -d "$destination/share/omamobile-store"
++install -m644 store/*.qml store/Theme.js "$destination/share/omamobile-store/"
++install -Dm644 applications/io.npack.Store.desktop \
++  "$destination/share/applications/io.npack.Store.desktop"
++install -Dm644 icons/io.npack.Store.svg \
++  "$destination/share/icons/hicolor/scalable/apps/io.npack.Store.svg"
++install -Dm755 ../../tools/npack-rpc "$destination/lib/omamobile-store/npack-rpc"
++install -Dm644 ../../LICENSE "$destination/share/licenses/omamobile-store/LICENSE"
+diff --git a/packages/omamobile-store/store/AppCard.qml b/packages/omamobile-store/store/AppCard.qml
+new file mode 100644
+index 0000000..306b030
+--- /dev/null
++++ b/packages/omamobile-store/store/AppCard.qml
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: MIT
++import QtQuick
++import QtQuick.Layouts
++import "Theme.js" as Theme
++
++Item {
++  id: card
++
++  property var pkg: ({})
++  property string iconSource: ""
++  signal tapped()
++
++  Rectangle {
++    anchors.fill: parent
++    radius: Theme.radius
++    color: press.pressed ? Theme.surfaceHigh : Theme.surface
++    border.width: 1
++    border.color: "#242832"
++  }
++
++  ColumnLayout {
++    anchors.fill: parent
++    anchors.margins: 12
++    spacing: 8
++
++    Item {
++      Layout.fillWidth: true
++      Layout.preferredHeight: 56
++
++      Image {
++        id: icon
++        anchors.centerIn: parent
++        width: 56
++        height: 56
++        source: card.iconSource
++        visible: source !== ""
++        fillMode: Image.PreserveAspectFit
++        asynchronous: true
++      }
++      Rectangle {
++        anchors.centerIn: parent
++        width: 56
++        height: 56
++        radius: 14
++        color: Theme.surfaceHigh
++        visible: !icon.visible
++        Text {
++          anchors.centerIn: parent
++          text: (card.pkg.name || "?").charAt(0).toUpperCase()
++          color: Theme.accent
++          font.pixelSize: 26
++          font.bold: true
++        }
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      text: card.pkg.name || ""
++      color: Theme.text
++      font.pixelSize: 16
++      font.bold: true
++      elide: Text.ElideRight
++    }
++    Text {
++      Layout.fillWidth: true
++      Layout.fillHeight: true
++      text: card.pkg.app && card.pkg.app.summary ? card.pkg.app.summary : ""
++      color: Theme.textDim
++      font.pixelSize: 12
++      wrapMode: Text.WordWrap
++      maximumLineCount: 3
++      elide: Text.ElideRight
++    }
++  }
++
++  MouseArea {
++    id: press
++    anchors.fill: parent
++    onClicked: card.tapped()
++  }
++}
+diff --git a/packages/omamobile-store/store/BrowsePage.qml b/packages/omamobile-store/store/BrowsePage.qml
+new file mode 100644
+index 0000000..48cb85f
+--- /dev/null
++++ b/packages/omamobile-store/store/BrowsePage.qml
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: MIT
++pragma ComponentBehavior: Bound
++import QtQuick
++import QtQuick.Controls
++import QtQuick.Layouts
++import "Theme.js" as Theme
++
++Item {
++  id: page
++
++  property var results: []
++  property var categories: []
++  property var icons: ({})
++  property string query: ""
++  property string category: ""
++  property bool busy: false
++  property string error: ""
++
++  signal queryEdited(string value)
++  signal categorySelected(string value)
++  signal openPackage(var pkg)
++  signal refreshRequested()
++  signal iconNeeded(var pkg)
++
++  ColumnLayout {
++    anchors.fill: parent
++    anchors.margins: Theme.pad
++    spacing: 12
++
++    TextField {
++      id: search
++      Layout.fillWidth: true
++      Layout.preferredHeight: Theme.touch
++      placeholderText: "Search apps"
++      text: page.query
++      color: Theme.text
++      placeholderTextColor: Theme.textDim
++      font.pixelSize: 17
++      leftPadding: 16
++      rightPadding: 16
++      onTextEdited: page.queryEdited(text)
++      background: Rectangle {
++        radius: Theme.radius
++        color: Theme.surface
++        border.width: 1
++        border.color: search.activeFocus ? Theme.accent : "#242832"
++      }
++    }
++
++    Flickable {
++      Layout.fillWidth: true
++      Layout.preferredHeight: 42
++      contentWidth: chips.width
++      clip: true
++      boundsBehavior: Flickable.StopAtBounds
++
++      Row {
++        id: chips
++        spacing: 8
++        Repeater {
++          model: [{ category: "", count: 0 }].concat(page.categories)
++          delegate: Rectangle {
++            id: chipDelegate
++            required property var modelData
++            height: 38
++            radius: 19
++            width: label.implicitWidth + 28
++            color: (modelData.category || "") === page.category ? Theme.accent : Theme.surface
++            Text {
++              id: label
++              anchors.centerIn: parent
++              text: (chipDelegate.modelData.category || "All") + (chipDelegate.modelData.count ? "  " + chipDelegate.modelData.count : "")
++              color: (chipDelegate.modelData.category || "") === page.category ? Theme.accentText : Theme.text
++              font.pixelSize: 13
++            }
++            MouseArea {
++              anchors.fill: parent
++              onClicked: page.categorySelected(chipDelegate.modelData.category || "")
++            }
++          }
++        }
++      }
++    }
++
++    Item {
++      Layout.fillWidth: true
++      Layout.fillHeight: true
++
++      GridView {
++        id: grid
++        anchors.fill: parent
++        visible: page.results.length > 0
++        cellWidth: Math.max(1, Math.floor(width / 2))
++        cellHeight: 180
++        clip: true
++        model: page.results
++        delegate: Item {
++          id: gridDelegate
++          required property var modelData
++          width: grid.cellWidth
++          height: grid.cellHeight
++          AppCard {
++            anchors.fill: parent
++            anchors.margins: 6
++            pkg: gridDelegate.modelData
++            iconSource: page.icons[gridDelegate.modelData.release_event_id] || ""
++            Component.onCompleted: page.iconNeeded(gridDelegate.modelData)
++            onTapped: page.openPackage(gridDelegate.modelData)
++          }
++        }
++      }
++
++      ColumnLayout {
++        anchors.centerIn: parent
++        width: Math.min(parent.width, 420)
++        visible: page.results.length === 0
++        spacing: 12
++
++        Text {
++          Layout.fillWidth: true
++          text: page.busy ? "Loading…" : (page.error !== "" ? page.error : "No apps yet.")
++          color: page.error !== "" ? Theme.danger : Theme.textDim
++          font.pixelSize: 15
++          wrapMode: Text.WordWrap
++          horizontalAlignment: Text.AlignHCenter
++        }
++        StoreButton {
++          Layout.alignment: Qt.AlignHCenter
++          Layout.preferredWidth: 200
++          label: "Refresh catalogue"
++          enabled: !page.busy
++          onClicked: page.refreshRequested()
++        }
++      }
++    }
++  }
++}
+diff --git a/packages/omamobile-store/store/InstalledPage.qml b/packages/omamobile-store/store/InstalledPage.qml
+new file mode 100644
+index 0000000..7c25859
+--- /dev/null
++++ b/packages/omamobile-store/store/InstalledPage.qml
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: MIT
++pragma ComponentBehavior: Bound
++import QtQuick
++import QtQuick.Layouts
++import "Theme.js" as Theme
++
++Item {
++  id: page
++
++  property var installed: []
++  property bool busy: false
++
++  signal removeRequested(var pkg)
++  signal refreshRequested()
++
++  ColumnLayout {
++    anchors.fill: parent
++    anchors.margins: Theme.pad
++    spacing: 12
++
++    RowLayout {
++      Layout.fillWidth: true
++
++      Text {
++        Layout.fillWidth: true
++        text: "Installed"
++        color: Theme.text
++        font.pixelSize: 22
++        font.bold: true
++      }
++      StoreButton {
++        Layout.preferredWidth: 120
++        label: "Refresh"
++        primary: false
++        enabled: !page.busy
++        onClicked: page.refreshRequested()
++      }
++    }
++
++    ListView {
++      Layout.fillWidth: true
++      Layout.fillHeight: true
++      clip: true
++      spacing: 8
++      model: page.installed
++
++      delegate: Rectangle {
++        id: installedRow
++        required property var modelData
++        width: ListView.view.width
++        height: 74
++        radius: Theme.radius
++        color: Theme.surface
++
++        RowLayout {
++          anchors.fill: parent
++          anchors.margins: 12
++          spacing: 10
++
++          ColumnLayout {
++            Layout.fillWidth: true
++            spacing: 2
++
++            Text {
++              Layout.fillWidth: true
++              text: installedRow.modelData.name
++              color: Theme.text
++              font.pixelSize: 16
++              font.bold: true
++              elide: Text.ElideRight
++            }
++            Text {
++              Layout.fillWidth: true
++              text: installedRow.modelData.version + "  ·  "
++                + (installedRow.modelData.npub ? installedRow.modelData.npub.slice(0, 14) + "…" : "")
++              color: Theme.textDim
++              font.pixelSize: 12
++              elide: Text.ElideRight
++            }
++          }
++
++          StoreButton {
++            Layout.preferredWidth: 96
++            label: "Remove"
++            primary: false
++            enabled: !page.busy
++            onClicked: page.removeRequested(installedRow.modelData)
++          }
++        }
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: page.installed.length === 0
++      text: "Nothing installed yet."
++      color: Theme.textDim
++      horizontalAlignment: Text.AlignHCenter
++    }
++  }
++}
+diff --git a/packages/omamobile-store/store/PackagePage.qml b/packages/omamobile-store/store/PackagePage.qml
+new file mode 100644
+index 0000000..93d1456
+--- /dev/null
++++ b/packages/omamobile-store/store/PackagePage.qml
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: MIT
++pragma ComponentBehavior: Bound
++import QtQuick
++import QtQuick.Layouts
++import "Theme.js" as Theme
++
++Flickable {
++  id: page
++
++  property var pkg: null
++  property string iconSource: ""
++  property bool installed: false
++  property bool busy: false
++  property string operation: ""
++  property string error: ""
++
++  signal installRequested(var pkg, bool trust)
++  signal removeRequested(var pkg)
++
++  contentWidth: width
++  contentHeight: column.height + 2 * Theme.pad
++  clip: true
++
++  ColumnLayout {
++    id: column
++    x: Theme.pad
++    y: Theme.pad
++    width: page.width - 2 * Theme.pad
++    spacing: 14
++
++    RowLayout {
++      Layout.fillWidth: true
++      spacing: 14
++
++      Rectangle {
++        Layout.preferredWidth: 76
++        Layout.preferredHeight: 76
++        radius: 18
++        color: Theme.surface
++
++        Image {
++          anchors.fill: parent
++          anchors.margins: 8
++          source: page.iconSource
++          visible: source !== ""
++          fillMode: Image.PreserveAspectFit
++        }
++        Text {
++          anchors.centerIn: parent
++          visible: page.iconSource === ""
++          text: (page.pkg ? page.pkg.name : "?").charAt(0).toUpperCase()
++          color: Theme.accent
++          font.pixelSize: 34
++          font.bold: true
++        }
++      }
++
++      ColumnLayout {
++        Layout.fillWidth: true
++        spacing: 4
++
++        Text {
++          Layout.fillWidth: true
++          text: page.pkg ? page.pkg.name : ""
++          color: Theme.text
++          font.pixelSize: 26
++          font.bold: true
++          elide: Text.ElideRight
++        }
++        Text {
++          Layout.fillWidth: true
++          text: page.pkg
++            ? page.pkg.version + "  ·  " + (page.pkg.npub ? page.pkg.npub.slice(0, 14) + "…" : "unknown publisher")
++            : ""
++          color: Theme.textDim
++          font.pixelSize: 13
++          elide: Text.ElideRight
++        }
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      text: page.pkg && page.pkg.app && page.pkg.app.summary ? page.pkg.app.summary : ""
++      color: Theme.text
++      font.pixelSize: 17
++      wrapMode: Text.WordWrap
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: text !== ""
++      text: page.pkg && page.pkg.app && page.pkg.app.description ? page.pkg.app.description : ""
++      color: Theme.textDim
++      font.pixelSize: 14
++      wrapMode: Text.WordWrap
++    }
++
++    Flow {
++      Layout.fillWidth: true
++      spacing: 6
++      Repeater {
++        model: page.pkg && page.pkg.app && page.pkg.app.categories ? page.pkg.app.categories : []
++        delegate: Rectangle {
++          id: categoryChip
++          required property string modelData
++          height: 28
++          radius: 14
++          width: chip.implicitWidth + 20
++          color: Theme.surface
++          Text {
++            id: chip
++            anchors.centerIn: parent
++            text: categoryChip.modelData
++            color: Theme.textDim
++            font.pixelSize: 12
++          }
++        }
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      text: page.pkg && page.pkg.trust === "trusted"
++        ? "Trusted publisher"
++        : "Untrusted publisher: review before installing"
++      color: page.pkg && page.pkg.trust === "trusted" ? Theme.ok : Theme.warn
++      font.pixelSize: 13
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: text !== ""
++      text: page.pkg && page.pkg.details && page.pkg.details.post_install
++        && page.pkg.details.post_install.length
++        ? "Installing also: " + page.pkg.details.post_install.join(", ")
++        : ""
++      color: Theme.textDim
++      font.pixelSize: 13
++      wrapMode: Text.WordWrap
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: page.operation !== ""
++      text: page.operation
++      color: Theme.accent
++      font.pixelSize: 14
++      wrapMode: Text.WordWrap
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: page.error !== ""
++      text: page.error
++      color: Theme.danger
++      font.pixelSize: 14
++      wrapMode: Text.WordWrap
++    }
++
++    RowLayout {
++      Layout.fillWidth: true
++      spacing: 10
++
++      StoreButton {
++        Layout.fillWidth: true
++        visible: page.installed
++        label: "Remove"
++        primary: false
++        enabled: !page.busy
++        onClicked: page.removeRequested(page.pkg)
++      }
++
++      StoreButton {
++        Layout.fillWidth: true
++        visible: !page.installed && page.pkg && page.pkg.trust !== "trusted"
++        label: "Install once"
++        primary: false
++        enabled: !page.busy
++        onClicked: page.installRequested(page.pkg, false)
++      }
++
++      StoreButton {
++        Layout.fillWidth: true
++        visible: !page.installed
++        label: page.pkg && page.pkg.trust === "trusted" ? "Install" : "Trust and install"
++        enabled: !page.busy
++        onClicked: page.installRequested(page.pkg, page.pkg && page.pkg.trust === "trusted")
++      }
++    }
++  }
++}
+diff --git a/packages/omamobile-store/store/Rpc.qml b/packages/omamobile-store/store/Rpc.qml
+new file mode 100644
+index 0000000..0d5310e
+--- /dev/null
++++ b/packages/omamobile-store/store/Rpc.qml
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: MIT
++import QtQuick
++import Quickshell
++import Quickshell.Io
++
++// One request to npackd through tools/npack-rpc. The helper is a separate
++// process so the QML side never handles the Unix socket, and so a hung
++// daemon can be killed with the process.
++Item {
++  id: root
++
++  property string method: ""
++  property var params: ({})
++  property string helper: Quickshell.env("NPACK_RPC") || Quickshell.shellPath("npack-rpc")
++  property string socket: Quickshell.env("NPACKD_SOCKET") || ""
++  readonly property bool busy: process.running
++
++  signal result(var value)
++  signal failure(string message)
++
++  function call(method, params) {
++    root.method = method
++    root.params = params || ({})
++    if (process.running) process.running = false
++    process.running = true
++  }
++
++  Process {
++    id: process
++    running: false
++    command: {
++      var args = ["python3", root.helper, root.method, JSON.stringify(root.params)]
++      if (root.socket !== "") args.push("--socket", root.socket)
++      return args
++    }
++    stdout: StdioCollector { id: out; waitForEnd: true }
++    stderr: StdioCollector { id: err; waitForEnd: true }
++    onExited: (code) => {
++      if (code !== 0) {
++        root.failure((err.text || "").trim() || ("npack-rpc exited " + code))
++        return
++      }
++      try {
++        root.result(JSON.parse(out.text))
++      } catch (error) {
++        root.failure("bad response from npack-rpc: " + error)
++      }
++    }
++  }
++}
+diff --git a/packages/omamobile-store/store/SettingsPage.qml b/packages/omamobile-store/store/SettingsPage.qml
+new file mode 100644
+index 0000000..1f4d397
+--- /dev/null
++++ b/packages/omamobile-store/store/SettingsPage.qml
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: MIT
++pragma ComponentBehavior: Bound
++import QtQuick
++import QtQuick.Layouts
++import "Theme.js" as Theme
++
++Flickable {
++  id: page
++
++  property var config: ({})
++  property bool busy: false
++
++  signal refreshCatalogueRequested()
++  signal removeTrustRequested(string publisher)
++
++  contentWidth: width
++  contentHeight: column.height + 2 * Theme.pad
++  clip: true
++
++  ColumnLayout {
++    id: column
++    x: Theme.pad
++    y: Theme.pad
++    width: page.width - 2 * Theme.pad
++    spacing: 16
++
++    Text {
++      Layout.fillWidth: true
++      text: "Settings"
++      color: Theme.text
++      font.pixelSize: 22
++      font.bold: true
++    }
++
++    Text {
++      Layout.fillWidth: true
++      text: "Relays"
++      color: Theme.text
++      font.pixelSize: 15
++      font.bold: true
++    }
++    Repeater {
++      model: page.config.relays || []
++      delegate: Text {
++        required property string modelData
++        Layout.fillWidth: true
++        text: modelData
++        color: Theme.textDim
++        font.pixelSize: 12
++        elide: Text.ElideRight
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      text: "Trusted publishers"
++      color: Theme.text
++      font.pixelSize: 15
++      font.bold: true
++    }
++    Repeater {
++      model: page.config.trusted_publishers || []
++      delegate: RowLayout {
++        id: trustRow
++        required property var modelData
++        Layout.fillWidth: true
++        spacing: 8
++
++        Text {
++          Layout.fillWidth: true
++          text: trustRow.modelData.label || trustRow.modelData.nip05
++            || trustRow.modelData.npub || trustRow.modelData.publisher
++          color: Theme.textDim
++          font.pixelSize: 12
++          elide: Text.ElideRight
++        }
++        StoreButton {
++          Layout.preferredWidth: 90
++          label: "Remove"
++          primary: false
++          enabled: !page.busy
++          onClicked: page.removeTrustRequested(trustRow.modelData.publisher)
++        }
++      }
++    }
++    Text {
++      Layout.fillWidth: true
++      visible: (page.config.trusted_publishers || []).length === 0
++      text: "Nobody is trusted yet. The store asks before installing from an unknown publisher."
++      color: Theme.textDim
++      font.pixelSize: 12
++      wrapMode: Text.WordWrap
++    }
++
++    StoreButton {
++      Layout.fillWidth: true
++      label: "Refresh catalogue"
++      enabled: !page.busy
++      onClicked: page.refreshCatalogueRequested()
++    }
++
++    Text {
++      Layout.fillWidth: true
++      text: "Apps are installed for this user under ~/.local and run with your access. There is no sandbox; only install from publishers you trust."
++      color: Theme.textDim
++      font.pixelSize: 12
++      wrapMode: Text.WordWrap
++    }
++  }
++}
+diff --git a/packages/omamobile-store/store/StoreButton.qml b/packages/omamobile-store/store/StoreButton.qml
+new file mode 100644
+index 0000000..61f0573
+--- /dev/null
++++ b/packages/omamobile-store/store/StoreButton.qml
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++import QtQuick
++import "Theme.js" as Theme
++
++Rectangle {
++  id: button
++
++  property string label: ""
++  property bool primary: true
++  signal clicked()
++
++  implicitHeight: Theme.touch
++  radius: Theme.radius
++  color: !enabled ? Theme.surfaceHigh
++    : press.pressed ? Qt.darker(primary ? Theme.accent : Theme.surfaceHigh, 1.15)
++    : primary ? Theme.accent : Theme.surfaceHigh
++  opacity: enabled ? 1 : 0.5
++
++  Text {
++    anchors.centerIn: parent
++    text: button.label
++    color: button.primary ? Theme.accentText : Theme.text
++    font.pixelSize: 16
++    font.bold: true
++  }
++
++  MouseArea {
++    id: press
++    anchors.fill: parent
++    enabled: button.enabled
++    onClicked: button.clicked()
++  }
++}
+diff --git a/packages/omamobile-store/store/Theme.js b/packages/omamobile-store/store/Theme.js
+new file mode 100644
+index 0000000..3dd66c1
+--- /dev/null
++++ b/packages/omamobile-store/store/Theme.js
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: MIT
++.pragma library
++
++// Omamobile's phone palette, kept close to the shell's dark surfaces.
++const bg = "#0f1014"
++const surface = "#181a20"
++const surfaceHigh = "#22252d"
++const text = "#eceef2"
++const textDim = "#9aa0ab"
++const accent = "#7aa2f7"
++const accentText = "#0b1020"
++const danger = "#f7768e"
++const warn = "#e0af68"
++const ok = "#9ece6a"
++const radius = 14
++const pad = 16
++const touch = 48
+diff --git a/packages/omamobile-store/store/UpdatesPage.qml b/packages/omamobile-store/store/UpdatesPage.qml
+new file mode 100644
+index 0000000..2f186fe
+--- /dev/null
++++ b/packages/omamobile-store/store/UpdatesPage.qml
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: MIT
++pragma ComponentBehavior: Bound
++import QtQuick
++import QtQuick.Layouts
++import "Theme.js" as Theme
++
++Item {
++  id: page
++
++  property var updates: []
++  property bool busy: false
++  property string operation: ""
++
++  signal updateAllRequested()
++  signal checkRequested()
++
++  ColumnLayout {
++    anchors.fill: parent
++    anchors.margins: Theme.pad
++    spacing: 12
++
++    RowLayout {
++      Layout.fillWidth: true
++
++      Text {
++        Layout.fillWidth: true
++        text: "Updates"
++        color: Theme.text
++        font.pixelSize: 22
++        font.bold: true
++      }
++      StoreButton {
++        Layout.preferredWidth: 100
++        label: "Check"
++        primary: false
++        enabled: !page.busy
++        onClicked: page.checkRequested()
++      }
++      StoreButton {
++        Layout.preferredWidth: 130
++        label: "Update all"
++        visible: page.updates.length > 0
++        enabled: !page.busy
++        onClicked: page.updateAllRequested()
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: page.operation !== ""
++      text: page.operation
++      color: Theme.accent
++      font.pixelSize: 14
++      wrapMode: Text.WordWrap
++    }
++
++    ListView {
++      Layout.fillWidth: true
++      Layout.fillHeight: true
++      clip: true
++      spacing: 8
++      model: page.updates
++
++      delegate: Rectangle {
++        id: updateRow
++        required property var modelData
++        width: ListView.view.width
++        height: modelData.revoked ? 96 : 66
++        radius: Theme.radius
++        color: Theme.surface
++
++        ColumnLayout {
++          anchors.fill: parent
++          anchors.margins: 12
++          spacing: 2
++
++          Text {
++            Layout.fillWidth: true
++            text: updateRow.modelData.reference
++            color: Theme.text
++            font.pixelSize: 15
++            font.bold: true
++            elide: Text.ElideRight
++          }
++          Text {
++            Layout.fillWidth: true
++            text: updateRow.modelData.current_version + "  →  " + (updateRow.modelData.available_version || "?")
++            color: Theme.textDim
++            font.pixelSize: 13
++          }
++          Text {
++            Layout.fillWidth: true
++            visible: !!updateRow.modelData.revoked
++            text: "Revoked: " + (updateRow.modelData.revoked || "")
++            color: Theme.danger
++            font.pixelSize: 12
++            wrapMode: Text.WordWrap
++          }
++        }
++      }
++    }
++
++    Text {
++      Layout.fillWidth: true
++      visible: page.updates.length === 0
++      text: page.busy ? "Checking…" : "Everything is up to date."
++      color: Theme.textDim
++      horizontalAlignment: Text.AlignHCenter
++    }
++  }
++}
+diff --git a/packages/omamobile-store/store/shell.qml b/packages/omamobile-store/store/shell.qml
+new file mode 100644
+index 0000000..2bf3143
+--- /dev/null
++++ b/packages/omamobile-store/store/shell.qml
+@@ -0,0 +1,542 @@
++// SPDX-License-Identifier: MIT
++pragma ComponentBehavior: Bound
++import QtQuick
++import QtQuick.Layouts
++import Quickshell
++import Quickshell.Wayland
++import "Theme.js" as Theme
++
++// npack's app store for Omamobile: browse the signed catalogue, install per
++// user under ~/.local, remove, and update. The daemon does the work; this is
++// a QML client over tools/npack-rpc.
++ShellRoot {
++  PanelWindow {
++    id: window
++
++    anchors { top: true; bottom: true; left: true; right: true }
++    color: Theme.bg
++    WlrLayershell.layer: WlrLayer.Overlay
++    WlrLayershell.namespace: "omamobile-store"
++    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
++
++    property string page: "browse"
++    property var config: ({ relays: [], trusted_publishers: [] })
++    property var results: []
++    property var categories: []
++    property var installed: []
++    property var updates: []
++    property var selected: null
++    property string query: ""
++    property string category: ""
++    property bool busy: false
++    property string notice: ""
++    property string error: ""
++    property string operation: ""
++    property var icons: ({})
++    property var iconPending: ({})
++    property var iconQueue: []
++    property int transactionId: -1
++    property var pendingTrustInstall: null
++    property bool autoRefreshed: false
++
++    readonly property var relays: config.relays || []
++
++    function fail(message) {
++      window.error = message
++      window.busy = false
++      window.operation = ""
++    }
++
++    function installedVersion(pkg) {
++      if (!pkg) return ""
++      for (var i = 0; i < window.installed.length; i++) {
++        var candidate = window.installed[i]
++        if (candidate.publisher === pkg.publisher && candidate.name === pkg.name) {
++          return candidate.version
++        }
++      }
++      return ""
++    }
++    function isInstalled(pkg) { return installedVersion(pkg) !== "" }
++
++    function loadConfig() { configRpc.call("GetConfig", {}) }
++
++    function loadCatalogue() {
++      window.busy = true
++      window.error = ""
++      searchRpc.call("Search", {
++        query: window.query,
++        relay: window.relays,
++        include_untrusted: true,
++        host_only: true,
++        category: window.category !== "" ? window.category : undefined,
++        sort: "recent",
++        limit: 96
++      })
++      categoriesRpc.call("ListCategories", {
++        relay: window.relays,
++        include_untrusted: true,
++        host_only: true
++      })
++      window.loadInstalled()
++      window.checkUpdates()
++    }
++
++    function refreshCatalogue() {
++      window.busy = true
++      window.error = ""
++      window.notice = ""
++      refreshRpc.call("RefreshCatalogue", { relay: window.relays })
++    }
++
++    function loadInstalled() { installedRpc.call("ListInstalled", {}) }
++
++    function checkUpdates() {
++      window.busy = true
++      updatesRpc.call("CheckUpdates", { relay: window.relays })
++    }
++
++    function startInstall(pkg, trustOnce) {
++      window.busy = true
++      window.error = ""
++      window.operation = "Starting install…"
++      installRpc.call("Install", {
++        package: pkg.publisher + "/" + pkg.name,
++        relay: window.relays,
++        trust_once: trustOnce ? [pkg.publisher] : [],
++        allow_capability: [],
++        async: true
++      })
++    }
++
++    function install(pkg, trust) {
++      if (!pkg) return
++      window.error = ""
++      if (trust && pkg.trust !== "trusted") {
++        window.pendingTrustInstall = pkg
++        window.busy = true
++        window.operation = "Trusting publisher…"
++        trustRpc.call("AddTrustedPublisher", { publisher: pkg.publisher })
++      } else {
++        window.startInstall(pkg, pkg.trust !== "trusted")
++      }
++    }
++
++    function remove(pkg) {
++      if (!pkg) return
++      window.busy = true
++      window.error = ""
++      window.operation = "Removing…"
++      removeRpc.call("Remove", { package: pkg.publisher + "/" + pkg.name })
++    }
++
++    function updateAll() {
++      window.busy = true
++      window.error = ""
++      window.operation = "Updating…"
++      updateRpc.call("Update", { relay: window.relays, async: true })
++    }
++
++    function removeTrust(publisher) {
++      untrustRpc.call("RemoveTrustedPublisher", { publisher: publisher })
++    }
++
++    function watchTransaction(id, label) {
++      window.transactionId = id
++      window.busy = true
++      window.operation = label + "…"
++      transactionTimer.restart()
++      transactionRpc.call("GetTransaction", { transaction_id: id })
++    }
++
++    function onTransaction(value) {
++      if (!value) {
++        transactionTimer.stop()
++        window.busy = false
++        return
++      }
++      if (value.status === "running") {
++        var progress = value.progress || {}
++        window.operation = (progress.package ? progress.package + ": " : "")
++          + (progress.stage || "working")
++        transactionTimer.restart()
++      } else if (value.status === "succeeded") {
++        transactionTimer.stop()
++        window.busy = false
++        window.operation = ""
++        window.notice = "Done."
++        window.loadInstalled()
++        window.checkUpdates()
++      } else if (value.status === "failed") {
++        transactionTimer.stop()
++        window.busy = false
++        window.operation = ""
++        window.fail(value.error || "The operation failed.")
++      } else if (value.status === "cancelled") {
++        transactionTimer.stop()
++        window.busy = false
++        window.operation = ""
++        window.notice = "Cancelled."
++      }
++    }
++
++    function requestIcon(pkg) {
++      var id = pkg && pkg.release_event_id
++      if (!id || window.icons[id] !== undefined || window.iconPending[id]) return
++      window.iconPending[id] = true
++      window.iconQueue.push(id)
++      window.pumpIcons()
++    }
++
++    function pumpIcons() {
++      if (iconRpc.busy || window.iconQueue.length === 0) return
++      var id = window.iconQueue.shift()
++      iconRpc.call("GetIcon", { release_event_id: id })
++    }
++
++    function onIcon(value) {
++      var id = iconRpc.params.release_event_id
++      if (value && value.data) {
++        var next = Object.assign({}, window.icons)
++        next[id] = "data:" + (value.media_type || "image/png") + ";base64," + value.data
++        window.icons = next
++      }
++      delete window.iconPending[id]
++      window.pumpIcons()
++    }
++
++    function onIconFailed() {
++      var id = iconRpc.params.release_event_id
++      delete window.iconPending[id]
++      window.pumpIcons()
++    }
++
++    Component.onCompleted: window.loadConfig()
++
++    Keys.onPressed: (event) => {
++      if (event.key === Qt.Key_Escape) {
++        if (window.page === "browse") Qt.quit()
++        else window.page = "browse"
++        event.accepted = true
++      }
++    }
++
++    Timer {
++      id: searchTimer
++      interval: 250
++      repeat: false
++      onTriggered: {
++        window.busy = true
++        searchRpc.call("Search", {
++          query: window.query,
++          relay: window.relays,
++          include_untrusted: true,
++          host_only: true,
++          category: window.category !== "" ? window.category : undefined,
++          sort: "recent",
++          limit: 96
++        })
++      }
++    }
++
++    Timer {
++      id: transactionTimer
++      interval: 600
++      repeat: false
++      onTriggered: {
++        if (window.transactionId >= 0) {
++          transactionRpc.call("GetTransaction", { transaction_id: window.transactionId })
++        }
++      }
++    }
++
++    ColumnLayout {
++      anchors.fill: parent
++      spacing: 0
++
++      Rectangle {
++        Layout.fillWidth: true
++        height: 64
++        color: Theme.bg
++
++        RowLayout {
++          anchors.fill: parent
++          anchors.leftMargin: 12
++          anchors.rightMargin: 12
++          spacing: 8
++
++          StoreButton {
++            Layout.preferredWidth: 56
++            label: window.page === "browse" ? "✕" : "‹"
++            primary: false
++            onClicked: {
++              if (window.page === "browse") Qt.quit()
++              else window.page = "browse"
++            }
++          }
++          Text {
++            Layout.fillWidth: true
++            text: window.page === "browse" ? "Store"
++              : window.page === "package" && window.selected ? window.selected.name
++              : window.page === "installed" ? "Installed"
++              : window.page === "updates" ? "Updates"
++              : "Settings"
++            color: Theme.text
++            font.pixelSize: 20
++            font.bold: true
++            elide: Text.ElideRight
++          }
++          StoreButton {
++            Layout.preferredWidth: 110
++            label: "Refresh"
++            primary: false
++            enabled: !window.busy
++            onClicked: window.refreshCatalogue()
++          }
++        }
++      }
++
++      Rectangle {
++        Layout.fillWidth: true
++        height: 40
++        visible: window.notice !== ""
++        color: "#16241a"
++        Text {
++          anchors.centerIn: parent
++          text: window.notice
++          color: Theme.ok
++          font.pixelSize: 13
++        }
++      }
++
++      Rectangle {
++        Layout.fillWidth: true
++        height: 44
++        visible: window.error !== ""
++        color: "#2a161a"
++        Text {
++          anchors.fill: parent
++          anchors.margins: 8
++          text: window.error
++          color: Theme.danger
++          font.pixelSize: 12
++          wrapMode: Text.WordWrap
++          elide: Text.ElideRight
++          verticalAlignment: Text.AlignVCenter
++        }
++      }
++
++      StackLayout {
++        Layout.fillWidth: true
++        Layout.fillHeight: true
++        currentIndex: window.page === "browse" ? 0
++          : window.page === "package" ? 1
++          : window.page === "installed" ? 2
++          : window.page === "updates" ? 3
++          : 4
++
++        BrowsePage {
++          results: window.results
++          categories: window.categories
++          icons: window.icons
++          query: window.query
++          category: window.category
++          busy: window.busy
++          error: window.error
++          onQueryEdited: (value) => { window.query = value; searchTimer.restart() }
++          onCategorySelected: (value) => { window.category = value; window.loadCatalogue() }
++          onOpenPackage: (pkg) => { window.selected = pkg; window.page = "package"; window.requestIcon(pkg) }
++          onRefreshRequested: window.refreshCatalogue()
++          onIconNeeded: (pkg) => window.requestIcon(pkg)
++        }
++
++        PackagePage {
++          pkg: window.selected
++          iconSource: window.selected ? (window.icons[window.selected.release_event_id] || "") : ""
++          installed: window.isInstalled(window.selected)
++          busy: window.busy
++          operation: window.operation
++          error: window.error
++          onInstallRequested: (pkg, trust) => window.install(pkg, trust)
++          onRemoveRequested: (pkg) => window.remove(pkg)
++        }
++
++        InstalledPage {
++          installed: window.installed
++          busy: window.busy
++          onRemoveRequested: (pkg) => window.remove(pkg)
++          onRefreshRequested: window.loadInstalled()
++        }
++
++        UpdatesPage {
++          updates: window.updates
++          busy: window.busy
++          operation: window.operation
++          onUpdateAllRequested: window.updateAll()
++          onCheckRequested: window.checkUpdates()
++        }
++
++        SettingsPage {
++          config: window.config
++          busy: window.busy
++          onRefreshCatalogueRequested: window.refreshCatalogue()
++          onRemoveTrustRequested: (publisher) => window.removeTrust(publisher)
++        }
++      }
++
++      Rectangle {
++        Layout.fillWidth: true
++        height: 64
++        color: Theme.surface
++
++        RowLayout {
++          anchors.fill: parent
++          spacing: 0
++
++          Repeater {
++            model: [
++              { id: "browse", label: "Browse" },
++              { id: "installed", label: "Installed" },
++              { id: "updates", label: "Updates" },
++              { id: "settings", label: "Settings" }
++            ]
++            delegate: Item {
++              id: navItem
++              required property var modelData
++              Layout.fillWidth: true
++              Layout.fillHeight: true
++
++              Text {
++                anchors.centerIn: parent
++                text: navItem.modelData.label
++                color: window.page === navItem.modelData.id ? Theme.accent : Theme.textDim
++                font.pixelSize: 13
++                font.bold: window.page === navItem.modelData.id
++              }
++              MouseArea {
++                anchors.fill: parent
++                onClicked: {
++                  window.page = navItem.modelData.id
++                  if (navItem.modelData.id === "installed") window.loadInstalled()
++                  if (navItem.modelData.id === "updates") window.checkUpdates()
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++
++    Rpc {
++      id: configRpc
++      onResult: (value) => { window.config = value; window.loadCatalogue() }
++      onFailure: (message) => window.fail(message)
++    }
++    Rpc {
++      id: searchRpc
++      onResult: (value) => { window.results = value || []; window.busy = false; window.error = "" }
++      onFailure: (message) => {
++        window.busy = false
++        window.results = []
++        window.error = message
++        if (!window.autoRefreshed && message.indexOf("no local catalogue") >= 0) {
++          window.autoRefreshed = true
++          window.refreshCatalogue()
++        }
++      }
++    }
++    Rpc {
++      id: categoriesRpc
++      onResult: (value) => { window.categories = value || [] }
++      onFailure: (message) => { window.categories = [] }
++    }
++    Rpc {
++      id: installedRpc
++      onResult: (value) => { window.installed = value || [] }
++      onFailure: (message) => window.fail(message)
++    }
++    Rpc {
++      id: updatesRpc
++      onResult: (value) => { window.updates = value || []; window.busy = false }
++      onFailure: (message) => { window.busy = false; window.fail(message) }
++    }
++    Rpc {
++      id: refreshRpc
++      onResult: (value) => {
++        window.busy = false
++        window.notice = "Catalogue refreshed."
++        window.loadCatalogue()
++      }
++      onFailure: (message) => { window.busy = false; window.fail(message) }
++    }
++    Rpc {
++      id: installRpc
++      onResult: (value) => {
++        if (value && value.transaction_id) {
++          window.watchTransaction(value.transaction_id, "Installing " + (window.selected ? window.selected.name : "app"))
++        } else {
++          window.busy = false
++          window.loadInstalled()
++        }
++      }
++      onFailure: (message) => { window.busy = false; window.fail(message) }
++    }
++    Rpc {
++      id: removeRpc
++      onResult: (value) => {
++        window.busy = false
++        window.operation = ""
++        window.notice = "Removed."
++        window.page = "browse"
++        window.loadInstalled()
++      }
++      onFailure: (message) => { window.busy = false; window.fail(message) }
++    }
++    Rpc {
++      id: updateRpc
++      onResult: (value) => {
++        if (value && value.transaction_id) {
++          window.watchTransaction(value.transaction_id, "Updating installed apps")
++        } else {
++          window.busy = false
++          window.checkUpdates()
++        }
++      }
++      onFailure: (message) => { window.busy = false; window.fail(message) }
++    }
++    Rpc {
++      id: transactionRpc
++      onResult: (value) => window.onTransaction(value)
++      onFailure: (message) => {
++        transactionTimer.stop()
++        window.busy = false
++        window.fail(message)
++      }
++    }
++    Rpc {
++      id: iconRpc
++      onResult: (value) => window.onIcon(value)
++      onFailure: (message) => window.onIconFailed()
++    }
++    Rpc {
++      id: trustRpc
++      onResult: (value) => {
++        var pkg = window.pendingTrustInstall
++        window.pendingTrustInstall = null
++        window.loadConfig()
++        window.notice = "Publisher trusted."
++        if (pkg) window.startInstall(pkg, false)
++      }
++      onFailure: (message) => {
++        window.pendingTrustInstall = null
++        window.busy = false
++        window.fail(message)
++      }
++    }
++    Rpc {
++      id: untrustRpc
++      onResult: (value) => { window.loadConfig(); window.notice = "Publisher removed." }
++      onFailure: (message) => window.fail(message)
++    }
++  }
++}
+diff --git a/packages/omamobile-store/test/all b/packages/omamobile-store/test/all
+new file mode 100755
+index 0000000..344aa73
+--- /dev/null
++++ b/packages/omamobile-store/test/all
+@@ -0,0 +1,20 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++# The store's check: QML syntax and types, and the helper parses as Python.
++set -euo pipefail
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
++
++qmllint=$(command -v qmllint || true)
++if [[ -z $qmllint && -x /usr/lib/qt6/bin/qmllint ]]; then
++  qmllint=/usr/lib/qt6/bin/qmllint
++fi
++if [[ -z $qmllint ]]; then
++  echo "SKIP: qmllint not installed" >&2
++  exit 0
++fi
++
++for file in store/*.qml; do
++  "$qmllint" -I /usr/lib/qt6/qml "$file"
++done
++python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' ../../tools/npack-rpc
++echo "omamobile-store: ok"
+diff --git a/packages/omamobile-store/version b/packages/omamobile-store/version
+new file mode 100644
+index 0000000..6e8bf73
+--- /dev/null
++++ b/packages/omamobile-store/version
+@@ -0,0 +1 @@
++0.1.0
+diff --git a/tools/npack-rpc b/tools/npack-rpc
+new file mode 100755
+index 0000000..513ad38
+--- /dev/null
++++ b/tools/npack-rpc
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++"""Send one JSON-RPC request to npackd over its Unix socket.
++
++npackd speaks newline-delimited JSON on a Unix socket. This helper keeps the
++QML store free of socket handling: it sends one request, prints the result as
++JSON, and exits non-zero with the daemon's error on stderr.
++
++    npack-rpc GetConfig
++    npack-rpc Search '{"query":"helix","host_only":true}'
++    npack-rpc GetTransaction '{"transaction_id":3}' --raw
++
++The socket is $NPACKD_SOCKET, else $XDG_RUNTIME_DIR/npackd.sock, else
++/run/npackd.sock.
++"""
++import argparse
++import json
++import os
++import socket
++import sys
++
++
++def default_socket():
++    path = os.environ.get("NPACKD_SOCKET")
++    if path:
++        return path
++    runtime = os.environ.get("XDG_RUNTIME_DIR")
++    if runtime:
++        return os.path.join(runtime, "npackd.sock")
++    return "/run/npackd.sock"
++
++
++def call(path, method, params, timeout):
++    request = json.dumps({"id": 1, "method": method, "params": params}).encode()
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
++        sock.settimeout(timeout)
++        sock.connect(path)
++        sock.sendall(request + b"\n")
++        data = bytearray()
++        while b"\n" not in data:
++            chunk = sock.recv(65536)
++            if not chunk:
++                break
++            data.extend(chunk)
++    line = bytes(data).split(b"\n", 1)[0]
++    if not line:
++        raise RuntimeError("npackd closed the connection without a response")
++    return json.loads(line)
++
++
++def main(argv):
++    parser = argparse.ArgumentParser(
++        description="Send one JSON-RPC request to npackd and print the result.",
++    )
++    parser.add_argument("method", help="daemon method, for example Search")
++    parser.add_argument(
++        "params",
++        nargs="?",
++        default="{}",
++        help="JSON object of parameters (default: {})",
++    )
++    parser.add_argument("--socket", default=default_socket(), help="daemon socket path")
++    parser.add_argument("--timeout", type=float, default=120.0, help="seconds to wait")
++    parser.add_argument(
++        "--raw",
++        action="store_true",
++        help="print the whole response (id, result or error) instead of the result",
++    )
++    args = parser.parse_args(argv)
++
++    try:
++        params = json.loads(args.params)
++    except json.JSONDecodeError as error:
++        parser.error(f"params is not JSON: {error}")
++    if not isinstance(params, dict):
++        parser.error("params must be a JSON object")
++
++    try:
++        response = call(args.socket, args.method, params, args.timeout)
++    except (OSError, RuntimeError, json.JSONDecodeError) as error:
++        print(f"npack-rpc: {error}", file=sys.stderr)
++        return 1
++
++    if args.raw:
++        print(json.dumps(response))
++    elif "error" in response:
++        print(f"npack-rpc: {response['error']}", file=sys.stderr)
++        return 1
++    else:
++        print(json.dumps(response.get("result"), indent=2))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
 -- 
 2.56.0
 
