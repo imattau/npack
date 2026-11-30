@@ -177,9 +177,12 @@ entries after uninstall. Regenerating on removal is a small future addition.
 (root, pages, card, theme, RPC wrapper), `tools/npack-rpc`, the launcher
 wrapper, desktop entry, icon and `npk/omamobile-store/`. `qmllint` is clean;
 the `.npk` builds and installs per user, expands the desktop `Exec=`, and the
-bundled helper answers `GetConfig` from a live daemon. A full UI run needs a
-Wayland compositor with layer-shell; the host here has one, but the store is a
-full-screen layer, so the runtime check belongs on the phone.
+bundled helper answers `GetConfig` from a live daemon. It also rendered in
+Omamobile's desktop harness (`phone/dev/run-desktop`) at the phone's 480×1040
+logical size, showing the seeded helix card, category chips and bottom
+navigation. The click/install path was not exercised: the nested compositor
+lost its connection to the desktop mid-run, and pointer input needs `wlrctl`
+(not installed here).
 
 ---
 
