@@ -1,7 +1,7 @@
 From 67d9ef251f0154fd37c4ee2df6abc1b81e3cad2a Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:18:36 +1100
-Subject: [PATCH 1/4] npk: add the .npk pipeline and the helix seed package
+Subject: [PATCH 1/5] npk: add the .npk pipeline and the helix seed package
 
 tools/npk-convert turns a built Arch package (or a prepared payload)
 into a prefix-relative .npk: it drops Arch metadata, flattens usr/,
@@ -486,7 +486,7 @@ index 0000000..23900fa
 From dd58781620214b1d2311dba10aa3fb339edfc34d Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:33:47 +1100
-Subject: [PATCH 2/4] npk: add the store and its npackd bridge
+Subject: [PATCH 2/5] npk: add the store and its npackd bridge
 
 The QML store browses the signed catalogue, installs per user under
 ~/.local, removes apps and checks for updates. tools/npack-rpc keeps the
@@ -2289,7 +2289,7 @@ index 0000000..513ad38
 From 4b3c3c4240f3c28b0e89c7442c5e84439ae420a9 Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 21:46:30 +1100
-Subject: [PATCH 3/4] npk store: attach the key handler to an Item, not the
+Subject: [PATCH 3/5] npk store: attach the key handler to an Item, not the
  PanelWindow
 
 Quickshell warned that Keys cannot attach to a PanelWindow (it is not an
@@ -2342,7 +2342,7 @@ index 2bf3143..655c52f 100644
 From ca7d26734afad6a2a05d7b39ba5b884a4f0e1f84 Mon Sep 17 00:00:00 2001
 From: npack review <review@npack.invalid>
 Date: Mon, 30 Nov 2026 22:16:26 +1100
-Subject: [PATCH 4/4] npk: tag the seed with the omamobile platform and filter
+Subject: [PATCH 4/5] npk: tag the seed with the omamobile platform and filter
  the store
 
 npk-convert writes a package's platforms into the manifest, which npack
@@ -2447,6 +2447,52 @@ index 23900fa..7a5ee30 100755
      dependencies: [],
      conflicts: [],
      runtime_requires: $runtime,
+-- 
+2.56.0
+
+
+From 18ade9080aa2a75f146e118e550598d9fe5c26cc Mon Sep 17 00:00:00 2001
+From: npack review <review@npack.invalid>
+Date: Mon, 30 Nov 2026 22:35:16 +1100
+Subject: [PATCH 5/5] npk store: pass the omamobile platform to install, update
+ and checkUpdates
+
+npack now filters resolution by platform, so the store names its platform
+on the operations that select a release, not only on Search.
+---
+ packages/omamobile-store/store/shell.qml | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/packages/omamobile-store/store/shell.qml b/packages/omamobile-store/store/shell.qml
+index 9955a7a..88ab3c5 100644
+--- a/packages/omamobile-store/store/shell.qml
++++ b/packages/omamobile-store/store/shell.qml
+@@ -95,7 +95,7 @@ ShellRoot {
+ 
+     function checkUpdates() {
+       window.busy = true
+-      updatesRpc.call("CheckUpdates", { relay: window.relays })
++      updatesRpc.call("CheckUpdates", { relay: window.relays, platform: "omamobile" })
+     }
+ 
+     function startInstall(pkg, trustOnce) {
+@@ -107,6 +107,7 @@ ShellRoot {
+         relay: window.relays,
+         trust_once: trustOnce ? [pkg.publisher] : [],
+         allow_capability: [],
++        platform: "omamobile",
+         async: true
+       })
+     }
+@@ -136,7 +137,7 @@ ShellRoot {
+       window.busy = true
+       window.error = ""
+       window.operation = "Updating…"
+-      updateRpc.call("Update", { relay: window.relays, async: true })
++      updateRpc.call("Update", { relay: window.relays, platform: "omamobile", async: true })
+     }
+ 
+     function removeTrust(publisher) {
 -- 
 2.56.0
 

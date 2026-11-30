@@ -85,6 +85,13 @@ seed metadata lists `["omamobile"]`. npack parses it into
 every `Search` and `ListCategories`, so packages that never claimed Omamobile
 do not appear, and releases with no `platform` tags never match.
 
+Resolution is platform-aware too: `[install].platform` (or the `platform`
+field on the daemon's `Install`, `Update`, `CheckUpdates` and `GetPackage`)
+makes the resolver skip releases that name another platform, while releases
+with no `platform` tags stay eligible. The store sends it on those
+operations as well, so a later desktop release of the same name cannot be
+chosen for the phone.
+
 ---
 
 ## 4. Packaging pipeline
