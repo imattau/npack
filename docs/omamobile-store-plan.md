@@ -74,9 +74,16 @@ libadwaita (Nautilus, Phone, Messages), Qt6 + QML (settings, shell), `imv`,
 `gtksourceview5`, `gjs`, WebKitGTK or GStreamer, so those are bundle-or-skip
 per app.
 
-**Suitability:** npack has `os`/`arch` and categories but no touch/phone flag.
-The store should use a curated category (for example `Phone`) for the seed,
-and a small additive tag later if the catalogue grows.
+**Suitability:** npack has `os`/`arch` and categories, and the `platform` tag
+below; the store filters on it.
+
+**Platform filter.** Releases now carry a repeatable `platform` tag, and the
+seed metadata lists `["omamobile"]`. npack parses it into
+`Manifest.platforms`, signs and verifies it, returns it in
+`SearchResult.platforms`, and filters with `Search { "platform": "omamobile" }`
+(CLI: `npack search --platform omamobile`). The store sends that filter on
+every `Search` and `ListCategories`, so packages that never claimed Omamobile
+do not appear, and releases with no `platform` tags never match.
 
 ---
 

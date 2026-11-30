@@ -278,6 +278,7 @@ The important fields are:
 | `dependencies` | Other npack packages and version requirements. |
 | `conflicts` | Packages that cannot coexist with this package. |
 | `os`, `arch` | Compatibility target, such as `linux` and `x86_64`, or `any`. |
+| `platforms` | Platforms the release targets, from repeatable `platform` tags (for example `omamobile`). Empty means no claim beyond `os`/`arch`. |
 | `runtime_requires` | Host capabilities needed by the package, such as ELF libraries. |
 | `provides` | Capabilities supplied to other packages. |
 | `post_install` | Declarative installation actions (see below). |
@@ -469,6 +470,7 @@ Releases that publish a store listing can be browsed by category:
 npack categories                                  # "Utility (12)", most populous first
 npack search "" --category utility --sort name    # an empty query matches everything
 npack search "" --sort recent --limit 20          # newest releases first
+npack search "" --platform omamobile              # only releases that name the platform
 ```
 
 `npack categories` lists the categories in the catalogue with the number of
@@ -793,7 +795,7 @@ Supported methods, mirroring the CLI operations above:
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `Search` | `query` (empty matches everything), `relay[]`, `trusted_publisher[]`, `pubkey`, `refresh`, `no_cache`, `include_untrusted`, `category`, `sort` (`name` or `recent`), `limit`, `offset`, `only_trusted`, `host_only` | Array of matching releases, each with `trust` (`"trusted"` or `"unknown"`), `npub`, `published_at` and `compatible` (whether its os/arch fit this machine). With `include_untrusted` the trust list does not filter results. `only_trusted` keeps only publishers in the daemon's trust list (an empty list trusts no one); `host_only` keeps only compatible releases; `category` is case-insensitive. Filters apply before `sort`, `offset` and `limit`. |
+| `Search` | `query` (empty matches everything), `relay[]`, `trusted_publisher[]`, `pubkey`, `refresh`, `no_cache`, `include_untrusted`, `category`, `platform`, `sort` (`name` or `recent`), `limit`, `offset`, `only_trusted`, `host_only` | Array of matching releases, each with `trust` (`"trusted"` or `"unknown"`), `npub`, `published_at`, `platforms[]` (the release's `platform` tags) and `compatible` (whether its os/arch fit this machine). With `include_untrusted` the trust list does not filter results. `only_trusted` keeps only publishers in the daemon's trust list (an empty list trusts no one); `host_only` keeps only compatible releases; `platform` keeps only releases that name it (case-insensitive; releases with no `platform` tags never match); `category` is case-insensitive. Filters apply before `sort`, `offset` and `limit`. |
 | `ListCategories` | the same filters as `Search` (`category`, `sort`, `limit` and `offset` are ignored) | Array of `{category, count}`, most populous first, over the same set a browse view draws from. When some packages list no category (and there is at least one real category), the last entry is `{category: "Uncategorised", count, uncategorised: true}`; list those with `Search` and `"uncategorised": true`. |
 | `CatalogueStatus` | `store` (optional) | Read-only, no network: `{present, created_at, age_seconds, stale, stale_after_seconds, releases}` (only `present`, `stale` and `stale_after_seconds` when there is no catalogue). `stale` is true once the catalogue is more than 6 hours old. |
 | `RefreshCatalogue` | `relay[]`, `pubkey`, `store` (all optional) | Downloads the catalogue from the relays, saves it and returns the new `CatalogueStatus`. Callers asking at the same moment share one download, and a catalogue fetched in the last 30 seconds is returned as it is. If the relays return no releases at all while a real catalogue exists, the old one is kept and the call fails with `relay_unreachable`, because unreachable relays look like an empty answer. Not gated by PolicyKit, like `Search` with `refresh`. |
@@ -1415,7 +1417,7 @@ npack manifest <file.npk> --output <manifest.json>
 npack install <file.npk> [--user|--system|--store <path>]
 npack verify <file.npk-or-manifest.json>
 npack refresh [--relay <url>] [--pubkey <hex>] [--store <path>]
-npack search <query> [--refresh] [--no-cache] [--relay <url>] [--category <name> | --uncategorised] [--sort name|recent] [--limit <n>] [--store <path>]
+npack search <query> [--refresh] [--no-cache] [--relay <url>] [--category <name> | --uncategorised] [--platform <platform>] [--sort name|recent] [--limit <n>] [--store <path>]
 npack categories [--refresh] [--all-platforms] [--relay <url>] [--store <path>]
 npack info [<publisher>/]<name> [--trusted-publisher <hex>] [--store <path>]
 npack trust add <name@domain|npub|hex> [--yes] [--relay <url>]

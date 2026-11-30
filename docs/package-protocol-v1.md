@@ -104,6 +104,7 @@ Repeatable tags:
 | conflicts | name, requirement, or publisher, name, requirement |
 | requires | Runtime capability requirement |
 | provides | Runtime capability supplied by the package |
+| platform | Platform the release targets, a lower-case identifier such as `omamobile`; repeatable |
 | post-install | action, relative-path |
 | install-input | JSON-encoded install-input descriptor |
 | category | Store-listing category (see above) |

@@ -442,6 +442,8 @@ enum Command {
             help = "Only show this artifact kind (e.g. nix-recipe, or package for ordinary packages)"
         )]
         kind: Option<String>,
+        #[arg(long, help = "Only releases that name this platform (e.g. omamobile)")]
+        platform: Option<String>,
         #[arg(
             long,
             help = "Query relays directly for this search only, without touching the local catalogue"
@@ -938,6 +940,10 @@ struct Manifest {
     arch: String,
     #[serde(default = "default_format")]
     format: String,
+    /// Platforms this release targets, from repeatable `platform` tags (for
+    /// example `omamobile`). Empty means no claim beyond `os`/`arch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    platforms: Vec<String>,
     /// Optional artifact kind (e.g. `nix-recipe`). Absent or `package` means
     /// an ordinary installable package; any other kind is metadata-only and
     /// is consumed through `npack resolve` by an external tool, never installed.
@@ -1047,6 +1053,7 @@ struct ResolvedRelease {
     os: String,
     arch: String,
     format: String,
+    platforms: Vec<String>,
     kind: Option<String>,
     fork_of: Option<ForkOf>,
     artifact_urls: Vec<String>,
@@ -1318,6 +1325,7 @@ async fn main() -> Result<()> {
             pubkey,
             refresh,
             kind,
+            platform,
             no_cache,
             store,
             category,
@@ -1347,6 +1355,7 @@ async fn main() -> Result<()> {
                 refresh,
                 no_cache,
                 kind.as_deref(),
+                platform.as_deref(),
                 &options,
                 &root,
                 json,
@@ -2307,6 +2316,7 @@ fn init_package(
         os: os.into(),
         arch: arch.into(),
         format: "npk".into(),
+        platforms: vec![],
         kind,
         fork_of,
         runtime_requires: vec![],
@@ -2503,6 +2513,7 @@ async fn unpack_command(
             os: resolved.os.clone(),
             arch: resolved.arch.clone(),
             format: resolved.format.clone(),
+            platforms: resolved.platforms.clone(),
             kind: resolved.kind.clone(),
             fork_of: None,
             runtime_requires: resolved.runtime_requires.clone(),
@@ -3805,6 +3816,7 @@ fn build_resolved_release(
         os: manifest.os,
         arch: manifest.arch,
         format: manifest.format,
+        platforms: manifest.platforms,
         kind: manifest.kind,
         fork_of: manifest.fork_of,
         artifact_urls,
@@ -4304,6 +4316,43 @@ fn tag_value<'a>(event: &'a Event, kind: &str) -> Option<&'a str> {
         .and_then(Tag::content)
 }
 
+/// Every value of a repeatable tag, trimmed and lower-cased.
+fn tag_values(event: &Event, kind: &str) -> Vec<String> {
+    event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == kind)
+        .filter_map(Tag::content)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// A release's `platform` tags, validated. A platform is a lower-case
+/// identifier (`omamobile`, `omarchy`); unknown ones are kept, so a newer
+/// publisher can name one this client does not know yet.
+fn parse_platforms(event: &Event) -> Result<Vec<String>> {
+    let mut platforms = Vec::new();
+    for tag in event.tags.iter().filter(|tag| tag.kind() == "platform") {
+        let value = tag
+            .content()
+            .context("release event has a platform tag with no value")?
+            .trim()
+            .to_ascii_lowercase();
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("invalid platform tag in release event: {value}");
+        }
+        if !platforms.contains(&value) {
+            platforms.push(value);
+        }
+    }
+    Ok(platforms)
+}
+
 fn release_matches_target(event: &Event, target_os: &str, target_arch: &str) -> bool {
     let os = tag_value(event, "os").unwrap_or("any");
     let arch = tag_value(event, "arch").unwrap_or("any");
@@ -4584,6 +4633,7 @@ fn manifest_from_release(event: &Event, artifact: &Path, sha256: &str) -> Result
         validate_artifact_kind(kind)?;
     }
     let fork_of = parse_fork_of(event)?;
+    let platforms = parse_platforms(event)?;
     Ok(Manifest {
         app: AppMetadata {
             install_inputs,
@@ -4609,6 +4659,7 @@ fn manifest_from_release(event: &Event, artifact: &Path, sha256: &str) -> Result
         os: tag_value(event, "os").unwrap_or("any").into(),
         arch: tag_value(event, "arch").unwrap_or("any").into(),
         format: tag_value(event, "format").unwrap_or("opaque").into(),
+        platforms,
         kind,
         fork_of,
         runtime_requires,
@@ -4886,6 +4937,10 @@ struct SearchResult {
     version: String,
     sha256: String,
     content: String,
+    /// Platforms the release targets (`platform` tags), for example
+    /// `omamobile`; empty when it makes no claim.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    platforms: Vec<String>,
     kind: Option<String>,
     fork_of: Option<ForkOf>,
     /// Store-listing metadata (summary, categories, icon, ...), already
@@ -5028,6 +5083,7 @@ async fn search_releases(
     refresh: bool,
     no_cache: bool,
     kind: Option<&str>,
+    platform: Option<&str>,
     options: &SearchOptions,
     root: &Path,
     json_output: bool,
@@ -5044,6 +5100,14 @@ async fn search_releases(
     .await?
     .into_iter()
     .filter(|result| kind.is_none_or(|kind| result.kind.as_deref().unwrap_or("package") == kind))
+    .filter(|result| {
+        platform.is_none_or(|platform| {
+            result
+                .platforms
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(platform))
+        })
+    })
     .collect();
     let results = apply_search_options(matched, options);
     if json_output {
@@ -5192,6 +5256,7 @@ async fn search_matching_releases(
                 version: version.to_owned(),
                 sha256: tag_value(&event, "x").unwrap_or_default().to_owned(),
                 content: event.content.clone(),
+                platforms: tag_values(&event, "platform"),
                 kind: tag_value(&event, "kind").map(str::to_owned),
                 fork_of: parse_fork_of(&event).ok().flatten(),
                 app: Some(AppListing::from_app(&app_metadata_from_event(&event)))
@@ -7413,6 +7478,10 @@ struct SearchParams {
     /// Only releases whose os/arch fit this machine.
     #[serde(default)]
     host_only: bool,
+    /// Only releases that name this platform (`platform` tags), for example
+    /// `omamobile`. Empty releases never match a filter.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 /// Runs the catalogue search and the trust/host filters. Category, order and
@@ -7448,6 +7517,14 @@ async fn daemon_search_results(
     }
     if params.host_only {
         results.retain(|result| result.compatible);
+    }
+    if let Some(platform) = params.platform.as_deref() {
+        results.retain(|result| {
+            result
+                .platforms
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(platform))
+        });
     }
     Ok(results)
 }
@@ -8498,6 +8575,7 @@ fn verify_release_event(event: &Event, manifest: &Manifest) -> Result<()> {
         || event_manifest.conflicts != manifest.conflicts
         || event_manifest.runtime_requires != manifest.runtime_requires
         || event_manifest.provides != manifest.provides
+        || event_manifest.platforms != manifest.platforms
         || event_manifest.post_install != manifest.post_install
         || event_manifest.artifact_event != manifest.artifact_event
         || event_manifest.repo != manifest.repo
@@ -8560,6 +8638,19 @@ fn release_event_is_v1(event: &Event) -> bool {
         && ["d", "name", "version", "os", "arch", "format", "artifact"]
             .iter()
             .all(|kind| tag_value(event, kind).is_some())
+        && event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "platform")
+            .all(|tag| {
+                tag.content().is_some_and(|value| {
+                    let value = value.trim().to_ascii_lowercase();
+                    !value.is_empty()
+                        && value
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
+            })
 }
 
 fn revocation_event_is_v1(event: &Event) -> bool {
@@ -8681,6 +8772,9 @@ fn sign_release_event(manifest: &Manifest, secret_hex: &str, created_at: u64) ->
     }
     for provided in &manifest.provides {
         tags.push(vec!["provides".into(), provided.clone()]);
+    }
+    for platform in &manifest.platforms {
+        tags.push(vec!["platform".into(), platform.clone()]);
     }
     for action in &manifest.post_install {
         tags.push(vec![
@@ -12356,6 +12450,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12399,6 +12494,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12577,6 +12673,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12824,6 +12921,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12856,6 +12954,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "tar.zst".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12924,6 +13023,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "tar.zst".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12931,6 +13031,61 @@ mod tests {
             post_install: vec![],
         };
         sign_release_event(&manifest, secret_hex, 1_700_000_000)
+    }
+
+    #[test]
+    fn platform_tags_round_trip_and_reject_bad_values() -> Result<()> {
+        let secret = "11".repeat(32);
+        let mut manifest = Manifest {
+            app: AppMetadata::default(),
+            publisher: Keys::parse(&secret)?.public_key().to_hex(),
+            name: "phone-app".into(),
+            version: "1.0.0".into(),
+            artifact: "phone-app.npk".into(),
+            sha256: "00".repeat(32),
+            dependencies: vec![],
+            conflicts: vec![],
+            artifact_event: Some("11".repeat(32)),
+            repo: None,
+            commit: None,
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            format: "npk".into(),
+            platforms: vec!["omamobile".into(), "omarchy".into()],
+            kind: None,
+            fork_of: None,
+            runtime_requires: vec![],
+            provides: vec![],
+            post_install: vec![],
+        };
+        let event = sign_release_event(&manifest, &secret, 1_700_000_000)?;
+        assert_eq!(
+            event
+                .tags
+                .iter()
+                .filter(|tag| tag.kind() == "platform")
+                .filter_map(Tag::content)
+                .collect::<Vec<_>>(),
+            ["omamobile", "omarchy"]
+        );
+        assert!(release_event_is_v1(&event));
+        let parsed = manifest_from_release(&event, Path::new("phone-app.npk"), &manifest.sha256)?;
+        assert_eq!(parsed.platforms, ["omamobile", "omarchy"]);
+        verify_release_event(&event, &manifest)?;
+
+        // A malformed platform tag makes the release invalid.
+        let mut bad = event.clone();
+        bad.tags.push(Tag::parse(vec![
+            "platform".to_owned(),
+            "not a platform!".to_owned(),
+        ])?);
+        assert!(!release_event_is_v1(&bad));
+        assert!(manifest_from_release(&bad, Path::new("phone-app.npk"), &manifest.sha256).is_err());
+
+        // A manifest whose platforms do not match the event is refused.
+        manifest.platforms = vec!["omamobile".into()];
+        assert!(verify_release_event(&event, &manifest).is_err());
+        Ok(())
     }
 
     #[test]
@@ -13104,6 +13259,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13142,6 +13298,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13186,6 +13343,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13288,6 +13446,7 @@ mod tests {
             os: "any".into(),
             arch: "any".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: kind.map(str::to_owned),
             fork_of: None,
             runtime_requires: vec![],
@@ -13470,6 +13629,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13508,6 +13668,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13537,6 +13698,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             artifact_urls: vec!["https://example.com/a".into()],
@@ -13575,6 +13737,7 @@ mod tests {
             os: "any".into(),
             arch: "any".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             artifact_urls: vec![],
@@ -13712,6 +13875,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13744,6 +13908,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13778,6 +13943,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13832,6 +13998,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: default_format(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13886,6 +14053,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14011,6 +14179,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14196,6 +14365,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14224,6 +14394,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14354,6 +14525,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: default_format(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -15757,6 +15929,7 @@ mod tests {
             version: "1.0.0".into(),
             sha256: String::new(),
             content: String::new(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             app: (!categories.is_empty()).then(|| AppListing {
@@ -16544,6 +16717,7 @@ mod tests {
         keys: &Keys,
         name: &str,
         categories: &[&str],
+        platforms: &[&str],
         created_at: u64,
         os: &str,
     ) -> Result<Event> {
@@ -16557,17 +16731,32 @@ mod tests {
         manifest.sha256 = "ab".repeat(32);
         manifest.artifact_event = Some("11".repeat(32));
         manifest.os = os.into();
+        manifest.platforms = platforms.iter().map(|p| (*p).to_owned()).collect();
         sign_release_event(&manifest, &keys.secret_key().to_secret_hex(), created_at)
     }
 
     fn browse_catalogue(dir: &Path) -> Result<(Keys, Keys)> {
         let (alice, bob) = (Keys::generate(), Keys::generate());
         let releases = vec![
-            browse_release(&alice, "zebra", &["Utility", "Games"], 300, "any")?,
-            browse_release(&alice, "apple", &["utility"], 100, "any")?,
-            browse_release(&bob, "mango", &["Games"], 200, "any")?,
-            browse_release(&bob, "winonly", &["Utility"], 400, "plan9")?,
-            browse_release(&bob, "nolisting", &[], 500, "any")?,
+            browse_release(
+                &alice,
+                "zebra",
+                &["Utility", "Games"],
+                &["omamobile"],
+                300,
+                "any",
+            )?,
+            browse_release(&alice, "apple", &["utility"], &[], 100, "any")?,
+            browse_release(
+                &bob,
+                "mango",
+                &["Games"],
+                &["omamobile", "omarchy"],
+                200,
+                "any",
+            )?,
+            browse_release(&bob, "winonly", &["Utility"], &[], 400, "plan9")?,
+            browse_release(&bob, "nolisting", &[], &[], 500, "any")?,
         ];
         save_catalogue(
             dir,
@@ -16617,6 +16806,12 @@ mod tests {
             ["apple", "mango", "nolisting", "zebra"],
             "winonly is for another OS"
         );
+
+        // A platform filter keeps only releases that name it.
+        let phone = search(serde_json::json!({"platform": "omamobile", "sort": "name"}))?;
+        assert_eq!(names(&phone), ["mango", "zebra"]);
+        let desktop = search(serde_json::json!({"platform": "desktop"}))?;
+        assert!(names(&desktop).is_empty());
 
         let utility = search(serde_json::json!({"category": "UTILITY", "sort": "name"}))?;
         assert_eq!(
@@ -17079,6 +17274,7 @@ mod tests {
             version: "1.0.0".into(),
             sha256: String::new(),
             content: String::new(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             app: (!categories.is_empty()).then(|| AppListing {
