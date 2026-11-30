@@ -650,6 +650,11 @@ enum Command {
             help = "Pin to this exact release event ID"
         )]
         release: Option<String>,
+        #[arg(
+            long,
+            help = "Platform this machine is (e.g. omamobile); defaults to [install].platform"
+        )]
+        platform: Option<String>,
         #[arg(long = "relay", help = "Relay URL to query; repeatable")]
         relays: Vec<String>,
         #[arg(
@@ -735,6 +740,11 @@ enum Command {
             help = "Runtime capability this install may grant (e.g. service-manager); repeatable"
         )]
         allowed_capabilities: Vec<String>,
+        #[arg(
+            long,
+            help = "Platform this machine is (e.g. omamobile); defaults to [install].platform"
+        )]
+        platform: Option<String>,
         #[arg(long, help = "Report available updates without installing them")]
         check: bool,
         #[arg(
@@ -761,6 +771,11 @@ enum Command {
         os: Option<String>,
         #[arg(long, help = "Target architecture; defaults to the host architecture")]
         arch: Option<String>,
+        #[arg(
+            long,
+            help = "Platform this machine is (e.g. omamobile); defaults to [install].platform"
+        )]
+        platform: Option<String>,
         #[arg(
             long = "trusted-publisher",
             help = "Hex pubkey to trust for this operation; repeatable"
@@ -1522,6 +1537,7 @@ async fn main() -> Result<()> {
             package,
             output,
             release,
+            platform,
             relays,
             servers,
             trusted_publishers,
@@ -1539,6 +1555,7 @@ async fn main() -> Result<()> {
                 pubkey,
                 fork_as,
                 name,
+                platform,
                 &config,
             )
             .await?
@@ -1560,11 +1577,13 @@ async fn main() -> Result<()> {
             locked,
             offline,
             allowed_capabilities,
+            platform,
             check,
             notify,
         } => {
             if check && notify {
-                notify_updates_command(package, relays, store, user, system, &config).await?
+                notify_updates_command(package, relays, store, user, system, platform, &config)
+                    .await?
             } else if check {
                 check_updates_command(
                     package,
@@ -1574,6 +1593,7 @@ async fn main() -> Result<()> {
                     system,
                     trusted_publishers,
                     pubkey,
+                    platform,
                     &config,
                 )
                 .await?
@@ -1592,7 +1612,7 @@ async fn main() -> Result<()> {
                     locked,
                     offline,
                     allowed_capabilities,
-                    None,
+                    platform,
                     &config,
                     None,
                 )
@@ -1607,7 +1627,7 @@ async fn main() -> Result<()> {
                     trusted_publishers,
                     pubkey,
                     allowed_capabilities,
-                    None,
+                    platform,
                     &config,
                 )
                 .await?
@@ -1619,6 +1639,7 @@ async fn main() -> Result<()> {
             relays,
             os,
             arch,
+            platform,
             trusted_publishers,
             pubkey,
             lockfile,
@@ -1632,6 +1653,7 @@ async fn main() -> Result<()> {
                 relays,
                 os,
                 arch,
+                platform,
                 trusted_publishers,
                 pubkey,
                 lockfile,
@@ -1856,11 +1878,13 @@ async fn check_updates_command(
     system: bool,
     trusted_publishers: Vec<String>,
     pubkey: Option<String>,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     let relays = configured_relays(relays, config)?;
     let trusted_publishers = configured_publishers(trusted_publishers, config)?;
     let pubkey = pubkey.or_else(|| config.identity.pubkey.clone());
+    let platform = platform.or_else(|| config.install.platform.clone());
     let use_user = user || (!system && config.install.user);
     let root = install_paths(store.as_deref(), use_user).0;
     let package_filter = package.clone();
@@ -1893,7 +1917,7 @@ async fn check_updates_command(
             requirement.as_deref(),
             &trusted_publishers,
             installed_match,
-            config.install.platform.as_deref(),
+            platform.as_deref(),
         )
         .await
         .map(usize::from)
@@ -1918,7 +1942,7 @@ async fn check_updates_command(
                     Some(&requirement),
                     &trusted_publishers,
                     Some(package),
-                    config.install.platform.as_deref(),
+                    platform.as_deref(),
                 )
                 .await
                 {
@@ -2099,6 +2123,7 @@ async fn notify_updates_command(
     store: Option<PathBuf>,
     user: bool,
     system: bool,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     let store = store.or_else(|| system.then(default_system_store));
@@ -2111,6 +2136,7 @@ async fn notify_updates_command(
             relay: relays,
             user: use_user,
             store,
+            platform,
             ..CheckUpdatesParams::default()
         },
     )
@@ -2416,11 +2442,13 @@ async fn unpack_command(
     pubkey: Option<String>,
     fork_as: Option<String>,
     new_name: Option<String>,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     if output.exists() && output.read_dir()?.next().is_some() {
         bail!("output directory {} is not empty", output.display());
     }
+    let platform = platform.or_else(|| config.install.platform.clone());
     let release = release
         .map(|id| {
             id.parse::<EventId>()
@@ -2469,7 +2497,7 @@ async fn unpack_command(
             None,
             OS,
             ARCH,
-            config.install.platform.as_deref(),
+            platform.as_deref(),
         )
         .await
     };
@@ -3986,6 +4014,7 @@ async fn resolve_command(
     relays: Vec<String>,
     os: Option<String>,
     arch: Option<String>,
+    platform: Option<String>,
     trusted_publishers: Vec<String>,
     pubkey: Option<String>,
     lockfile: Option<PathBuf>,
@@ -4002,7 +4031,7 @@ async fn resolve_command(
         .transpose()?;
     let target_os = os.unwrap_or_else(|| OS.to_owned());
     let target_arch = arch.unwrap_or_else(|| ARCH.to_owned());
-    let platform = config.install.platform.clone();
+    let platform = platform.or_else(|| config.install.platform.clone());
     let relays = configured_relays(relays, config)?;
     let trusted_publishers = configured_publishers(trusted_publishers, config)?;
     let pubkey = pubkey.or_else(|| config.identity.pubkey.clone());

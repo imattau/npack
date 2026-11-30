@@ -158,9 +158,9 @@ builds them in one scope. Workflow and trust notes: `docs/using-npack.md`
     npack trust remove <name@domain|npub|hex>
     npack trust list [--names] [--relay <url>]
     npack fetch <sha256> --server <blossom-url> --output <path>
-    npack update [<publisher>/]<name> --relay <relay-url> [--user|--system] [--store <path>] [--lockfile <path>] [--locked] [--allow-capability <capability>] [--check [--notify]]  (`install-ref` remains a compatibility alias)
-    npack resolve [<publisher>/]<name> --relay <relay-url> [--requirement <semver>] [--lockfile <path>] [--locked] [--recursive] [--release <event-id>]
-    npack unpack [<publisher>/]<name> --output <dir> [--release <event-id>] [--fork-as <publisher> [--name <name>]]
+    npack update [<publisher>/]<name> --relay <relay-url> [--user|--system] [--store <path>] [--lockfile <path>] [--locked] [--allow-capability <capability>] [--platform <platform>] [--check [--notify]]  (`install-ref` remains a compatibility alias)
+    npack resolve [<publisher>/]<name> --relay <relay-url> [--requirement <semver>] [--lockfile <path>] [--locked] [--recursive] [--release <event-id>] [--platform <platform>]
+    npack unpack [<publisher>/]<name> --output <dir> [--release <event-id>] [--fork-as <publisher> [--name <name>]] [--platform <platform>]
     npack init <dir> --name <name> --publisher <key> [--kind <kind>] [--fork-of <publisher>/<name>@<release-id>]
     npack pack <source-directory> --output <package.npk>
     npack remove <publisher>/<name> [--user|--system] [--store <path>]

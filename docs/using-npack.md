@@ -1052,6 +1052,9 @@ user = false
 # platform = "omamobile"
 ```
 
+`--platform` on `update`, `resolve` and `unpack` overrides `[install].platform`
+for one command.
+
 When `identity.pubkey` is configured, npack reads that user's NIP-65
 `kind:10002` relay list and adds read-capable relays. The identity is also
 used to discover publisher Blossom servers through `kind:10063` events.
@@ -1429,7 +1432,7 @@ npack trust remove <name@domain|npub|hex>
 npack trust list [--names] [--relay <url>]
 npack install <publisher>/<name> [options]
 npack install-ref <publisher>/<name> [options]  # compatibility alias
-npack resolve <publisher>/<name> --relay <url> [options]
+npack resolve <publisher>/<name> --relay <url> [--platform <platform>] [options]
 npack update <publisher>/<name> [options]
 npack list [--user|--system]
 npack verify-installed [--user|--system]
