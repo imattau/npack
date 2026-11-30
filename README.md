@@ -37,6 +37,7 @@ are transport; clients verify the event signatures and artifact hash locally.
 See:
 
 - [Using npack](docs/using-npack.md)
+- [Web store](docs/store.md)
 - [Package protocol v1](docs/package-protocol-v1.md)
 - [Event fixtures](docs/package-event-fixtures.md)
 - [Release-key notes](docs/release-key-model.md)
@@ -71,6 +72,27 @@ cargo run --release -p npack-gui
 Releases ship three Linux packages (`.deb` and `.rpm`): `npack` (command line
 and service, no graphics libraries), `npack-gui` (the app) and `npack-desktop`
 (installs both). See [Install npack](docs/using-npack.md#install-npack).
+
+## Web store
+
+The repository root is also an nsite-compatible static catalogue of published
+releases: search, filters, package pages with versions and requirements,
+publisher pages, and a local per-account trust list. It reads signed events
+from the visitor's relays (their NIP-65 list when signed in, otherwise
+npack's defaults) and verifies icon hashes and NIP-05 names. It is read-only
+by design: installation stays in the CLI and desktop app.
+
+It is a Vite + React + TypeScript app, independent of the Rust crates:
+
+```bash
+npm install
+npm run dev     # development server
+npm run build   # dist/, plus dist/404.html for client-side routes
+```
+
+`?demo=1` opens a clearly labelled sample catalogue for reviewing the
+interface. The site identity and relays used for nsite deployment live in
+`.nsite/config.json`. See [docs/store.md](docs/store.md).
 
 ## Bootstrap installation
 

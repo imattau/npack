@@ -1,0 +1,302 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+
+  --color-attention: var(--attention);
+  --color-attention-foreground: var(--attention-foreground);
+  --color-trusted: var(--trusted);
+  --color-trusted-foreground: var(--trusted-foreground);
+
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --font-sans: "Inter", "Inter var", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  --animate-accordion-down: accordion-down 0.2s ease-out;
+  --animate-accordion-up: accordion-up 0.2s ease-out;
+
+  @keyframes accordion-down {
+    from {
+      height: 0;
+    }
+    to {
+      height: var(--radix-accordion-content-height);
+    }
+  }
+
+  @keyframes accordion-up {
+    from {
+      height: var(--radix-accordion-content-height);
+    }
+    to {
+      height: 0;
+    }
+  }
+}
+
+@utility container {
+  margin-inline: auto;
+  padding-inline: 1.25rem;
+  @media (width >= 640px) {
+    padding-inline: 2rem;
+  }
+  @media (width >= 1400px) {
+    max-width: 1400px;
+  }
+}
+
+/*
+ * Evermore Graphite, the same palette family as the npack desktop app:
+ * dark-first, low-chroma graphite neutrals and one cool-blue accent.
+ * Light and dark are separate, fully specified palettes rather than
+ * inversions, so both read as the same design.
+ */
+:root,
+.light {
+  --radius: 0.625rem;
+
+  --background: hsl(214 24% 97%);
+  --foreground: hsl(218 32% 10%);
+
+  --card: hsl(0 0% 100%);
+  --card-foreground: hsl(218 32% 10%);
+
+  --popover: hsl(0 0% 100%);
+  --popover-foreground: hsl(218 32% 10%);
+
+  --primary: hsl(216 68% 48%);
+  --primary-foreground: hsl(0 0% 100%);
+
+  --secondary: hsl(214 24% 93%);
+  --secondary-foreground: hsl(218 26% 18%);
+
+  --muted: hsl(214 24% 94%);
+  --muted-foreground: hsl(216 14% 42%);
+
+  --accent: hsl(214 40% 93%);
+  --accent-foreground: hsl(218 32% 12%);
+
+  --destructive: hsl(357 62% 45%);
+  --destructive-foreground: hsl(0 0% 100%);
+
+  --attention: hsl(32 68% 38%);
+  --attention-foreground: hsl(0 0% 100%);
+  --trusted: hsl(158 60% 30%);
+  --trusted-foreground: hsl(0 0% 100%);
+
+  --border: hsl(214 20% 87%);
+  --input: hsl(214 20% 84%);
+  --ring: hsl(216 68% 48%);
+
+  --chart-1: hsl(216 68% 48%);
+  --chart-2: hsl(158 55% 40%);
+  --chart-3: hsl(32 68% 52%);
+  --chart-4: hsl(276 45% 55%);
+  --chart-5: hsl(342 55% 52%);
+
+  --sidebar: hsl(0 0% 100%);
+  --sidebar-foreground: hsl(218 32% 10%);
+  --sidebar-primary: hsl(216 68% 48%);
+  --sidebar-primary-foreground: hsl(0 0% 100%);
+  --sidebar-accent: hsl(214 24% 94%);
+  --sidebar-accent-foreground: hsl(218 32% 10%);
+  --sidebar-border: hsl(214 20% 87%);
+  --sidebar-ring: hsl(216 68% 48%);
+
+  color-scheme: light;
+}
+
+.dark {
+  --background: hsl(220 26% 6%);
+  --foreground: hsl(214 28% 92%);
+
+  --card: hsl(220 20% 9%);
+  --card-foreground: hsl(214 28% 92%);
+
+  --popover: hsl(220 20% 10%);
+  --popover-foreground: hsl(214 28% 92%);
+
+  --primary: hsl(216 97% 72%);
+  --primary-foreground: hsl(221 50% 8%);
+
+  --secondary: hsl(220 16% 15%);
+  --secondary-foreground: hsl(214 24% 88%);
+
+  --muted: hsl(220 16% 13%);
+  --muted-foreground: hsl(216 14% 62%);
+
+  --accent: hsl(219 20% 16%);
+  --accent-foreground: hsl(214 28% 94%);
+
+  --destructive: hsl(357 72% 58%);
+  --destructive-foreground: hsl(220 30% 8%);
+
+  --attention: hsl(33 76% 62%);
+  --attention-foreground: hsl(30 45% 8%);
+  --trusted: hsl(158 58% 55%);
+  --trusted-foreground: hsl(160 40% 7%);
+
+  --border: hsl(219 17% 17%);
+  --input: hsl(219 17% 21%);
+  --ring: hsl(216 97% 72%);
+
+  --chart-1: hsl(216 97% 72%);
+  --chart-2: hsl(158 58% 55%);
+  --chart-3: hsl(33 76% 62%);
+  --chart-4: hsl(276 55% 68%);
+  --chart-5: hsl(342 65% 66%);
+
+  --sidebar: hsl(220 21% 8%);
+  --sidebar-foreground: hsl(214 28% 92%);
+  --sidebar-primary: hsl(216 97% 72%);
+  --sidebar-primary-foreground: hsl(221 50% 8%);
+  --sidebar-accent: hsl(219 20% 14%);
+  --sidebar-accent-foreground: hsl(214 28% 94%);
+  --sidebar-border: hsl(219 17% 16%);
+  --sidebar-ring: hsl(216 97% 72%);
+
+  color-scheme: dark;
+}
+
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-border, currentcolor);
+  }
+
+  html {
+    scrollbar-color: var(--color-border) transparent;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    min-height: 100svh;
+    background-image:
+      radial-gradient(60rem 34rem at 15% -10%, color-mix(in oklab, var(--color-primary) 10%, transparent), transparent 70%),
+      radial-gradient(48rem 30rem at 95% 0%, color-mix(in oklab, var(--color-chart-4) 8%, transparent), transparent 70%);
+    background-repeat: no-repeat;
+    background-attachment: fixed;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--color-primary) 32%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--color-ring) 70%, transparent);
+    outline-offset: 2px;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+}
+
+@layer utilities {
+  /* A faint engineering grid, used behind the hero. */
+  .surface-grid {
+    background-image:
+      linear-gradient(to right, color-mix(in oklab, var(--color-border) 55%, transparent) 1px, transparent 1px),
+      linear-gradient(to bottom, color-mix(in oklab, var(--color-border) 55%, transparent) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(70% 60% at 50% 20%, black, transparent 78%);
+  }
+
+  .rule-dashed {
+    background-image: linear-gradient(
+      to right,
+      color-mix(in oklab, var(--color-border) 90%, transparent) 50%,
+      transparent 50%
+    );
+    background-size: 8px 1px;
+    background-repeat: repeat-x;
+  }
+
+  .text-gradient {
+    background: linear-gradient(
+      100deg,
+      var(--color-foreground) 25%,
+      color-mix(in oklab, var(--color-primary) 82%, var(--color-foreground)) 100%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .animate-rise {
+    animation: rise 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}

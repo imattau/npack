@@ -1,4 +1,13 @@
 /target/
-.DS_Store
-.env
+node_modules
+dist
 *.log
+*.local
+.eslintcache
+*.tsbuildinfo
+.DS_Store
+
+# Secrets
+.env
+.env.*
+!.env.example
