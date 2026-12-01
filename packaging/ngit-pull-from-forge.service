@@ -1,0 +1,15 @@
+[Unit]
+Description=Advance npack's Nostr (ngit) state to match GitHub on a clean fast-forward
+Documentation=https://github.com/imattau/npack/blob/master/docs/github-actions.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Point this at your own checkout: a clone with both the forge remote
+# (origin, by default) and the nostr remote, where `ngit --customize` already
+# has a working signer for this repository. Edit the path below.
+WorkingDirectory=%h/workspace/npack
+# Exits 1 on a real divergence without changing anything; see the script's
+# header comment for the manual recovery command. PATH must include ngit.
+ExecStart=/usr/bin/env bash packaging/ngit-pull-from-forge.sh master

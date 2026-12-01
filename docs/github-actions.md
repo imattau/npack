@@ -95,9 +95,44 @@ The other direction stays deliberate, because publishing signed state needs a
 maintainer key: with a `nostr` remote in your checkout, `git push nostr master`
 sends your commits to ngit.
 
+## Pulling from GitHub, on the ngit side
+
+`ngit-pull.yml` only ever writes to GitHub (through the repository's own
+token); it never pushes anything to Nostr. The matching direction —
+advancing Nostr's state when GitHub is ahead — needs a Nostr signing key
+(`ngit --customize` → `nostr.signer`, an nsec or NIP-46 bunker), which
+GitHub Actions does not have and should not be given. That half runs instead
+as a plain script wherever the repository's signer is already configured:
+`packaging/ngit-pull-from-forge.sh`, with `packaging/ngit-pull-from-forge.service`
+and `.timer` to run it hourly as a systemd user unit (edit the
+`WorkingDirectory` in the `.service` file to your checkout first, then
+`systemctl --user enable --now ngit-pull-from-forge.timer`).
+
+It fetches `origin` and compares with the same `git rev-list --left-right
+--count` ahead/behind check `ngit-pull.yml` effectively performs, in the
+other direction:
+
+| ahead (nostr-only) | behind (GitHub-only) | Result |
+| --- | --- | --- |
+| 0 | 0 | In sync, no-op |
+| 0 | > 0 | Clean fast-forward: fast-forward the local branch, then `ngit sync --trust-server --ref-name <branch>` |
+| > 0 | 0 | GitHub isn't ahead; nothing to do here (that's `ngit-pull.yml`'s job) |
+| > 0 | > 0 | **Diverged.** Exits 1 without changing anything. |
+
+It never runs plain `ngit sync` or `ngit sync --force` to resolve a
+divergence — those publish or re-publish Nostr state to git servers; they do
+not reconcile two sides that have each made commits the other lacks. A real
+divergence needs a human: merge or rebase, then push the result wherever it
+belongs (`git push nostr +<branch>` to make Nostr match a resolved local
+branch, or push to GitHub the usual way).
+
 ## Limits worth knowing
 
 - Scheduled runs are best effort and GitHub disables them after 60 days
   without repository activity.
 - Only the default branch is merged; other branches on ngit are fetched but
   not mirrored.
+- `ngit-pull-from-forge.sh`/`.timer` run outside GitHub Actions and are only
+  as reliable as the machine and signer they're scheduled on; nothing
+  verifies they're actually running. A stopped timer just means GitHub-side
+  commits stop reaching Nostr until someone runs the script or re-enables it.
