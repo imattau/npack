@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Pre-push hook: before `git push nostr <branch>` actually sends anything,
+# fetch the forge (GitHub) remote and refuse the push if it has commits this
+# branch doesn't have yet. This is the ngit-side half of "check the other
+# side before writing": the GitHub side already gets this via the `push`
+# trigger on .github/workflows/ngit-pull.yml; nostr has no server-side hook
+# to do the same automatically, so this runs locally instead.
+#
+# Enable it with:
+#   git config core.hooksPath githooks
+#
+# Only fires for the remote named $NGIT_REMOTE (default: nostr); every other
+# push (including plain `git push origin ...`) is unaffected. Set
+# NGIT_SKIP_FORGE_CHECK=1 to push anyway, once, after you've already looked.
+#
+# Git calls this with the remote name as $1 and feeds lines of
+# "<local ref> <local sha1> <remote ref> <remote sha1>" on stdin; see
+# githooks(5).
+
+set -euo pipefail
+
+remote_name=$1
+ngit_remote=${NGIT_REMOTE:-nostr}
+forge_remote=${NGIT_FORGE_REMOTE:-origin}
+
+if [[ "$remote_name" != "$ngit_remote" ]]; then
+  exit 0
+fi
+
+if [[ "${NGIT_SKIP_FORGE_CHECK:-0}" = "1" ]]; then
+  echo "pre-push: NGIT_SKIP_FORGE_CHECK=1, not checking $forge_remote" >&2
+  exit 0
+fi
+
+if ! git remote get-url "$forge_remote" >/dev/null 2>&1; then
+  echo "pre-push: no '$forge_remote' remote configured; skipping the forge check" >&2
+  exit 0
+fi
+
+status=0
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+  [[ "$local_sha" = "0000000000000000000000000000000000000000" ]] && continue # deleting a ref
+  branch=${local_ref#refs/heads/}
+  [[ "$branch" = "$local_ref" ]] && continue # not a branch (e.g. a tag)
+
+  if ! git fetch --no-tags --quiet "$forge_remote" "$branch" 2>/dev/null; then
+    echo "pre-push: could not fetch $forge_remote/$branch; pushing $branch anyway" >&2
+    continue
+  fi
+
+  behind=$(git rev-list --count "$local_sha..FETCH_HEAD")
+  if [[ "$behind" -gt 0 ]]; then
+    echo "pre-push: refusing to push $branch to $remote_name: $forge_remote/$branch has" \
+         "$behind commit(s) not in $local_sha. Merge or rebase first:" >&2
+    echo "  git fetch $forge_remote $branch && git merge FETCH_HEAD" >&2
+    echo "Or push anyway, once, with NGIT_SKIP_FORGE_CHECK=1 git push $remote_name $branch" >&2
+    status=1
+  fi
+done
+
+exit "$status"

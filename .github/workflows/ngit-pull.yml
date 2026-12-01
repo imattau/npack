@@ -4,10 +4,21 @@ name: Pull from ngit
 # default branch through a pull request. The mirror is a plain git server
 # (GRASP), so reading it needs no key, no ngit install and no secret.
 #
-# One direction only: pushing the other way still needs a maintainer key and
-# stays a deliberate `git push nostr <branch>`. See docs/github-actions.md.
+# Runs on every push to the default branch too, so a GitHub push checks ngit
+# for unseen work before anything else happens to it -- the matching check
+# for a push the other way (to the nostr remote) is the pre-push hook at
+# githooks/pre-push, since ngit has no server-side hook to run this from.
+#
+# One direction only: pushing the other way still needs a maintainer key.
+# See docs/github-actions.md and packaging/ngit-pull-from-forge.sh for the
+# other half, which runs outside GitHub Actions for the same reason.
 
 on:
+  push:
+    # Keep this in sync with the repository's actual default branch -- a
+    # literal name is required here, unlike the steps below which can read
+    # github.event.repository.default_branch at runtime.
+    branches: [master]
   schedule:
     # Hourly, a few minutes off the hour to avoid the busiest slot.
     - cron: "17 * * * *"
