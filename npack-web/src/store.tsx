@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { NPool, NRelay1 } from '@nostrify/nostrify';
 import type { NostrFilter } from '@nostrify/nostrify';
+import { publisherHex } from './publisher';
 import { Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronsLeft, ChevronsRight, FileUp, Heart, LayoutGrid, LoaderCircle, Package, RefreshCw, Search, Settings2, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
 
 type Page = 'browse' | 'installed' | 'updates' | 'health' | 'settings';
@@ -115,6 +116,20 @@ export default function Store() {
   const discoveryCache = useRef<{ key: string; ids: Set<string> } | null>(null);
 
   const relays = useMemo(() => asList<string>(config.relays), [config]);
+  const updateCount = updates.filter((item) => typeof item.available_version === 'string').length;
+  const updateByReference = useMemo(() => {
+    const map = new Map<string, Json>();
+    for (const item of updates) {
+      if (typeof item.available_version !== 'string') continue;
+      const { name, publisher } = referenceParts(str(item.reference));
+      if (name && publisher) map.set(`${publisherHex(publisher)}\u0000${name}`, item);
+    }
+    return map;
+  }, [updates]);
+
+  function updateForRow(row: PackageRow): Json | undefined {
+    return updateByReference.get(`${publisherHex(row.publisher)}\u0000${row.name}`);
+  }
 
   async function loadIcon(row: PackageRow) {
     const id = str(row.release_event_id);
@@ -169,6 +184,7 @@ export default function Store() {
     try {
       const nextConfig = await rpc<Json>('GetConfig'); setConfig(nextConfig);
       await loadInstalled();
+      void loadUpdatesQuietly();
       void browse(false, category, query, asList<string>(nextConfig.relays));
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not connect to npackd.'); }
   }
@@ -185,6 +201,13 @@ export default function Store() {
     try { setUpdates(await rpc<Json[]>('CheckUpdates')); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not check for updates.'); }
     finally { setRefreshing(false); }
+  }
+
+  // Discover uses update state for its badge and card tint. This check must not
+  // put the page into a loading state or show an error banner when it fails:
+  // browsing still works without badges.
+  async function loadUpdatesQuietly() {
+    try { setUpdates(await rpc<Json[]>('CheckUpdates')); } catch { /* badges are optional */ }
   }
 
   async function runHealth() {
@@ -228,7 +251,10 @@ export default function Store() {
 
   async function refreshAfterMutation() {
     await loadInstalled();
-    if (page === 'updates') setUpdates(await rpc<Json[]>('CheckUpdates'));
+    // On the Updates screen the list itself must refresh before the operation
+    // is reported done; elsewhere the badges can catch up in the background.
+    if (page === 'updates') await loadUpdatesQuietly();
+    else void loadUpdatesQuietly();
   }
 
   async function remove(row: PackageRow) {
@@ -276,7 +302,7 @@ export default function Store() {
 
   async function refreshCatalogue() {
     setBusy(true);
-    try { await rpc('RefreshCatalogue', { relay: relays }); await browse(true); setNotice('Catalogue refreshed.'); }
+    try { await rpc('RefreshCatalogue', { relay: relays }); await browse(true); void loadUpdatesQuietly(); setNotice('Catalogue refreshed.'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Catalogue refresh failed.'); }
     finally { setBusy(false); }
   }
@@ -334,7 +360,7 @@ export default function Store() {
       <nav>
         <NavButton active={page === 'browse'} icon={<LayoutGrid />} label="Discover" onClick={() => { setPage('browse'); setSelected(null); }} />
         <NavButton active={page === 'installed'} icon={<Package />} label="Installed" count={installed.length} onClick={() => { setPage('installed'); setSelected(null); }} />
-        <NavButton active={page === 'updates'} icon={<ArrowDownToLine />} label="Updates" onClick={() => { setPage('updates'); setSelected(null); }} />
+        <NavButton active={page === 'updates'} icon={<ArrowDownToLine />} label="Updates" count={updateCount || undefined} countTone="attention" onClick={() => { setPage('updates'); setSelected(null); }} />
       </nav>
       <div className="rail-bottom">
         <NavButton active={page === 'health'} icon={<Activity />} label="System health" onClick={() => { setPage('health'); setSelected(null); }} />
@@ -351,7 +377,7 @@ export default function Store() {
           </button>
           <div className="crumb">npack <span>/</span> {selected ? displayName(selected) : pageTitle(page)}</div>
         </div>
-        <div className="top-actions"><button className="icon-button" title="Refresh" disabled={loading || refreshing} onClick={() => { if (page === 'browse') void browse(true); else if (page === 'updates') void checkUpdates(); else if (page === 'health') void runHealth(); else void refreshInstalled(); }}><RefreshCw size={17} className={(loading || refreshing) ? 'spin' : ''} /></button><span className="connection"><i /> LOCAL SERVICE</span></div>
+        <div className="top-actions"><button className="icon-button" title="Refresh" disabled={loading || refreshing} onClick={() => { if (page === 'browse') { void browse(true); void loadUpdatesQuietly(); } else if (page === 'updates') void checkUpdates(); else if (page === 'health') void runHealth(); else void refreshInstalled(); }}><RefreshCw size={17} className={(loading || refreshing) ? 'spin' : ''} /></button><span className="connection"><i /> LOCAL SERVICE</span></div>
       </header>
       <div className="content">
         {error && <div className="banner error-banner"><AlertTriangle size={17} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
@@ -363,7 +389,7 @@ export default function Store() {
             <label className="searchbox"><Search size={19} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void browse(); }} placeholder="Search apps, tools and utilities" /><kbd>Enter</kbd></label>
             <div className="catalogue-meta"><span>{loading ? 'Finding packages…' : `${results.length} packages`}</span><span>{nostrCount === null ? 'Nostrify discovery' : `Nostrify checked ${nostrCount} release events`}</span><button onClick={() => void refreshCatalogue()} disabled={busy}><RefreshCw size={14} className={busy ? 'spin' : ''} /> {busy ? 'Refreshing…' : 'Refresh catalogue'}</button></div>
             <div className="browse-layout"><aside className="categories"><div className="section-label">CATEGORIES</div><button className={!category ? 'chosen' : ''} onClick={() => { setCategory(''); void browse(false, ''); }}>Everything <span>{results.length}</span></button>{categories.map((item) => <button key={item.category} className={category === item.category ? 'chosen' : ''} onClick={() => { setCategory(item.category); void browse(false, item.category); }}>{item.category}<span>{item.count}</span></button>)}</aside>
-              <div className="results-grid">{loading ? <div className="empty"><LoaderCircle className="spin" /><span>Connecting to relays…</span></div> : results.length ? results.map((row) => <PackageCard key={`${row.publisher}/${row.name}/${row.version}`} row={row} icon={icons[str(row.release_event_id)]} onClick={() => select(row)} />) : <div className="empty"><Search size={24} /><b>No packages found</b><span>Try a different search or refresh the catalogue.</span></div>}</div>
+              <div className="results-grid">{loading ? <div className="empty"><LoaderCircle className="spin" /><span>Connecting to relays…</span></div> : results.length ? results.map((row) => <PackageCard key={`${row.publisher}/${row.name}/${row.version}`} row={row} icon={icons[str(row.release_event_id)]} onClick={() => select(row)} update={updateForRow(row)} />) : <div className="empty"><Search size={24} /><b>No packages found</b><span>Try a different search or refresh the catalogue.</span></div>}</div>
             </div>
           </section> : page === 'installed' ? <section><PageHeading eyebrow="YOUR LIBRARY" title="Installed software" description="The packages currently on this computer." action={<button className="quiet-button" onClick={() => void refreshInstalled()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>} />{installed.length ? <div className="installed-list">{installed.map((row) => <div className="installed-row" key={`${row.publisher}/${row.name}`}><div className="app-glyph"><Package /></div><div className="installed-info"><b>{displayName(row)}</b><span>{row.version} <i>·</i> {publisherShort(row.npub ?? row.publisher)}</span></div><button className="quiet-button danger-text" onClick={() => setRemoveConfirm(row)}><Trash2 size={15} /> Remove</button></div>)}</div> : refreshing ? <div className="empty"><LoaderCircle className="spin" /><span>Loading installed packages…</span></div> : <EmptyState title="Nothing installed yet" detail="Browse the catalogue to find software for your system." action={<button className="primary-button" onClick={() => setPage('browse')}>Explore packages</button>} />}</section>
             : page === 'updates' ? <UpdatesPage updates={updates} refreshing={refreshing} busy={busy} onCheck={() => void checkUpdates()} onUpdateAll={() => void updateAll()} onUpdate={(item) => void updateOne(item)} onRemove={(item) => { const { name, publisher } = referenceParts(str(item.reference)); setRemoveConfirm({ name, version: str(item.current_version), publisher, app: { name } }); }} />
@@ -383,8 +409,9 @@ export default function Store() {
   </div>;
 }
 
-function NavButton({ active, icon, label, count, onClick }: { active: boolean; icon: React.ReactNode; label: string; count?: number; onClick: () => void }) {
-  return <button className={`nav-button ${active ? 'active' : ''}`} title={label} aria-label={label} onClick={onClick}>{icon}<span>{label}</span>{count !== undefined && <small>{count}</small>}</button>;
+function NavButton({ active, icon, label, count, countTone, onClick }: { active: boolean; icon: React.ReactNode; label: string; count?: number; countTone?: 'attention'; onClick: () => void }) {
+  const accessible = count !== undefined ? `${label} (${count})` : label;
+  return <button className={`nav-button ${active ? 'active' : ''}`} title={accessible} aria-label={accessible} onClick={onClick}>{icon}<span>{label}</span>{count !== undefined && <small className={countTone === 'attention' ? 'count-attention' : undefined}>{count}</small>}</button>;
 }
 function pageTitle(page: Page) { return ({ browse: 'Discover', installed: 'Installed', updates: 'Updates', health: 'System health', settings: 'Preferences' })[page]; }
 function progressText(progress: OperationProgress): string {
@@ -396,9 +423,11 @@ function PageHeading({ eyebrow, title, description, action }: { eyebrow: string;
 function AppIcon({ icon, className }: { icon?: string; className: string }) {
   return icon ? <img className={className} src={icon} alt="" /> : <span className={className}><Package /></span>;
 }
-function PackageCard({ row, icon, onClick }: { row: PackageRow; icon?: string; onClick: () => void }) {
+function PackageCard({ row, icon, onClick, update }: { row: PackageRow; icon?: string; onClick: () => void; update?: Json }) {
   const cats = asList<string>((row.app as Json | undefined)?.categories);
-  return <button className="package-card" onClick={onClick}><div className="card-top"><AppIcon icon={icon} className={`app-glyph glyph-${Math.abs(row.name.length % 5)}`} /><span className={`badge ${row.trust === 'trusted' ? 'trusted' : 'unknown'}`}>{row.trust === 'trusted' ? 'TRUSTED' : 'NEW PUBLISHER'}</span></div><b className="card-title">{displayName(row)}</b><p>{summary(row)}</p><div className="card-bottom"><span>{cats[0] ?? 'Software'}</span><span>v{row.version}</span></div></button>;
+  const available = update ? str(update.available_version) : '';
+  const current = update ? str(update.current_version) : '';
+  return <button className={`package-card ${update ? 'has-update' : ''}`} onClick={onClick}><div className="card-top"><AppIcon icon={icon} className={`app-glyph glyph-${Math.abs(row.name.length % 5)}`} /><div className="card-badges">{available && <span className="badge update" title={`Update ${current ? `${current} → ` : ''}${available} is available`}>UPDATE</span>}<span className={`badge ${row.trust === 'trusted' ? 'trusted' : 'unknown'}`}>{row.trust === 'trusted' ? 'TRUSTED' : 'NEW PUBLISHER'}</span></div></div><b className="card-title">{displayName(row)}</b><p>{summary(row)}</p><div className="card-bottom"><span>{cats[0] ?? 'Software'}</span>{available ? <span className="card-update-version">{current ? `v${current} → ` : ''}v{available}</span> : <span>v{row.version}</span>}</div></button>;
 }
 function PackageDetails({ row, icon, onBack, onInstall, onTrust, busy, installed }: { row: PackageRow; icon?: string; onBack: () => void; onInstall: () => void; onTrust: () => void; busy: boolean; installed: boolean }) {
   const app = row.app ?? {};

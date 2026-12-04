@@ -55,3 +55,14 @@
 .shell.rail-collapsed .nav-button svg{width:19px;height:19px}
 .shell.rail-collapsed .main{margin-left:68px;width:calc(100% - 68px)}
 @media(max-width:760px){.rail-toggle{display:none}}
+/* Discover: packages with an available update get a tinted card and badge. */
+.card-badges{display:flex;align-items:center;justify-content:flex-end;gap:5px;flex-wrap:wrap}
+.badge.update{background:#315c46;color:#fff;letter-spacing:.6px}
+.package-card.has-update{background:linear-gradient(180deg,#f3f7ef 0%,var(--white) 72%);border-color:#ccdbca;box-shadow:inset 3px 0 0 #5b8864}
+.package-card.has-update:hover{border-color:#a8c3a4;box-shadow:inset 3px 0 0 #4d7a57,0 7px 18px rgba(51,59,42,.07)}
+.card-update-version{color:#315c46;font-weight:700}
+/* Sidebar update count: a pill when open, a badge over the icon when closed. */
+.nav-button small.count-attention{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#e4eee6;color:#2e6048;font-size:9px;font-weight:700;flex:none}
+.shell.rail-collapsed .nav-button{position:relative}
+.shell.rail-collapsed .nav-button small.count-attention{display:inline-flex;position:absolute;top:3px;right:3px;min-width:16px;height:16px;padding:0 4px;background:#315c46;color:#fff;font-size:8px;line-height:1}
+@media(max-width:760px){.nav-button{position:relative}.nav-button small.count-attention{display:inline-flex;position:absolute;top:3px;right:3px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:#315c46;color:#fff;font-size:8px;line-height:1}}
