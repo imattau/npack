@@ -38,3 +38,20 @@
 .update-attention-actions .update-attention-copy{margin:0;flex:1;min-width:200px}
 @media(max-width:760px){.page-heading{flex-direction:column;align-items:flex-start;gap:14px}.heading-actions{width:100%;flex-wrap:wrap}.update-card{flex-wrap:wrap}.update-body{flex:1 1 200px;min-width:0}.update-action{width:100%;margin-left:0;order:3}.updates-attention .section-label{display:block;margin:0 0 10px}}
 @media(max-width:430px){.update-body{min-width:0}}
+/* Collapsible sidebar. The mobile breakpoint already uses the same 68px rail,
+   so this only has to do anything at desktop widths. */
+.topbar-left{display:flex;align-items:center;gap:10px;min-width:0}
+.topbar-left .crumb{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rail-toggle{flex:none}
+.shell.rail-collapsed .rail{width:68px;padding:18px 8px}
+.shell.rail-collapsed .brand{justify-content:center;padding:0 0 24px}
+.shell.rail-collapsed .brand>span:last-child,
+.shell.rail-collapsed .rail-label,
+.shell.rail-collapsed .nav-button span,
+.shell.rail-collapsed .nav-button small,
+.shell.rail-collapsed .scope,
+.shell.rail-collapsed .rail-foot{display:none}
+.shell.rail-collapsed .nav-button{justify-content:center;padding:0}
+.shell.rail-collapsed .nav-button svg{width:19px;height:19px}
+.shell.rail-collapsed .main{margin-left:68px;width:calc(100% - 68px)}
+@media(max-width:760px){.rail-toggle{display:none}}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { NPool, NRelay1 } from '@nostrify/nostrify';
 import type { NostrFilter } from '@nostrify/nostrify';
-import { Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, ArrowRight, Check, ChevronDown, FileUp, Heart, LayoutGrid, LoaderCircle, Package, RefreshCw, Search, Settings2, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronsLeft, ChevronsRight, FileUp, Heart, LayoutGrid, LoaderCircle, Package, RefreshCw, Search, Settings2, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
 
 type Page = 'browse' | 'installed' | 'updates' | 'health' | 'settings';
 type Json = Record<string, unknown>;
@@ -51,6 +51,9 @@ export default function Store() {
   const [categories, setCategories] = useState<{ category: string; count: number }[]>([]);
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
+  const [railCollapsed, setRailCollapsed] = useState(() => {
+    try { return window.localStorage.getItem('npack-web-rail-collapsed') === '1'; } catch { return false; }
+  });
   const [selected, setSelected] = useState<PackageRow | null>(null);
   const [updates, setUpdates] = useState<Json[]>([]);
   const [health, setHealth] = useState<Json | null>(null);
@@ -275,14 +278,22 @@ export default function Store() {
     setUpload(null);
   }
 
+  function toggleRail() {
+    setRailCollapsed((collapsed) => {
+      const next = !collapsed;
+      try { window.localStorage.setItem('npack-web-rail-collapsed', next ? '1' : '0'); } catch { /* ignore */ }
+      return next;
+    });
+  }
+
   function select(row: PackageRow) { setSelected(row); setServiceAllowed(false); setTrustConfirm(false); }
 
-  return <div className={`shell ${dropActive ? 'drop-active' : ''}`}
+  return <div className={`shell ${dropActive ? 'drop-active' : ''} ${railCollapsed ? 'rail-collapsed' : ''}`}
     onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
     onDragLeave={(event) => { if (event.currentTarget === event.target) setDropActive(false); }}
     onDrop={(event) => { event.preventDefault(); setDropActive(false); const file = event.dataTransfer.files.item(0); if (file) void inspectFile(file); }}>
     <aside className="rail">
-      <button className="brand" onClick={() => { setPage('browse'); setSelected(null); }}><span className="brand-mark"><Package size={21} /></span><span><b>npack</b><small>SOFTWARE, SIMPLY</small></span></button>
+      <button className="brand" aria-label="npack" onClick={() => { setPage('browse'); setSelected(null); }}><span className="brand-mark"><Package size={21} /></span><span><b>npack</b><small>SOFTWARE, SIMPLY</small></span></button>
       <div className="rail-label">LIBRARY</div>
       <nav>
         <NavButton active={page === 'browse'} icon={<LayoutGrid />} label="Discover" onClick={() => { setPage('browse'); setSelected(null); }} />
@@ -297,7 +308,15 @@ export default function Store() {
       </div>
     </aside>
     <main className="main">
-      <header className="topbar"><div className="crumb">npack <span>/</span> {selected ? displayName(selected) : pageTitle(page)}</div><div className="top-actions"><button className="icon-button" title="Refresh" disabled={loading || refreshing} onClick={() => { if (page === 'browse') void browse(true); else if (page === 'updates') void checkUpdates(); else if (page === 'health') void runHealth(); else void refreshInstalled(); }}><RefreshCw size={17} className={(loading || refreshing) ? 'spin' : ''} /></button><span className="connection"><i /> LOCAL SERVICE</span></div></header>
+      <header className="topbar">
+        <div className="topbar-left">
+          <button className="icon-button rail-toggle" title={railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-label={railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-expanded={!railCollapsed} onClick={toggleRail}>
+            {railCollapsed ? <ChevronsRight size={17} /> : <ChevronsLeft size={17} />}
+          </button>
+          <div className="crumb">npack <span>/</span> {selected ? displayName(selected) : pageTitle(page)}</div>
+        </div>
+        <div className="top-actions"><button className="icon-button" title="Refresh" disabled={loading || refreshing} onClick={() => { if (page === 'browse') void browse(true); else if (page === 'updates') void checkUpdates(); else if (page === 'health') void runHealth(); else void refreshInstalled(); }}><RefreshCw size={17} className={(loading || refreshing) ? 'spin' : ''} /></button><span className="connection"><i /> LOCAL SERVICE</span></div>
+      </header>
       <div className="content">
         {error && <div className="banner error-banner"><AlertTriangle size={17} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
         {notice && <div className="banner success-banner"><Check size={17} /><span>{notice}</span><button onClick={() => setNotice('')}><X size={16} /></button></div>}
@@ -329,7 +348,7 @@ export default function Store() {
 }
 
 function NavButton({ active, icon, label, count, onClick }: { active: boolean; icon: React.ReactNode; label: string; count?: number; onClick: () => void }) {
-  return <button className={`nav-button ${active ? 'active' : ''}`} onClick={onClick}>{icon}<span>{label}</span>{count !== undefined && <small>{count}</small>}</button>;
+  return <button className={`nav-button ${active ? 'active' : ''}`} title={label} aria-label={label} onClick={onClick}>{icon}<span>{label}</span>{count !== undefined && <small>{count}</small>}</button>;
 }
 function pageTitle(page: Page) { return ({ browse: 'Discover', installed: 'Installed', updates: 'Updates', health: 'System health', settings: 'Preferences' })[page]; }
 function progressText(progress: OperationProgress): string {
