@@ -8,6 +8,44 @@ type Json = Record<string, unknown>;
 type PackageRow = Json & { name: string; version: string; publisher: string; npub?: string; trust?: string; app?: Json };
 type OperationProgress = { label: string; stage: string; package?: string; detail?: string };
 
+/**
+ * The Electron window exposes this through a preload script. The browser store
+ * has no bridge and falls back to localStorage.
+ */
+interface NpackGuiBridge {
+  initialRailCollapsed?: boolean;
+  setRailCollapsed?: (collapsed: boolean) => void;
+}
+
+function guiBridge(): NpackGuiBridge | undefined {
+  return (window as unknown as { npackGui?: NpackGuiBridge }).npackGui;
+}
+
+function initialRailCollapsed(): boolean {
+  const bridge = guiBridge();
+  if (bridge && typeof bridge.initialRailCollapsed === 'boolean') {
+    return bridge.initialRailCollapsed;
+  }
+  try {
+    return window.localStorage.getItem('npack-web-rail-collapsed') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function rememberRailCollapsed(collapsed: boolean): void {
+  const bridge = guiBridge();
+  if (bridge && typeof bridge.setRailCollapsed === 'function') {
+    bridge.setRailCollapsed(collapsed);
+    return;
+  }
+  try {
+    window.localStorage.setItem('npack-web-rail-collapsed', collapsed ? '1' : '0');
+  } catch {
+    // A preference that cannot be saved must not break the page.
+  }
+}
+
 const launchToken = new URLSearchParams(window.location.hash.slice(1)).get('token');
 const token = launchToken ?? sessionStorage.getItem('npack-web-token') ?? '';
 if (launchToken) {
@@ -51,9 +89,7 @@ export default function Store() {
   const [categories, setCategories] = useState<{ category: string; count: number }[]>([]);
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
-  const [railCollapsed, setRailCollapsed] = useState(() => {
-    try { return window.localStorage.getItem('npack-web-rail-collapsed') === '1'; } catch { return false; }
-  });
+  const [railCollapsed, setRailCollapsed] = useState(initialRailCollapsed);
   const [selected, setSelected] = useState<PackageRow | null>(null);
   const [updates, setUpdates] = useState<Json[]>([]);
   const [health, setHealth] = useState<Json | null>(null);
@@ -281,7 +317,7 @@ export default function Store() {
   function toggleRail() {
     setRailCollapsed((collapsed) => {
       const next = !collapsed;
-      try { window.localStorage.setItem('npack-web-rail-collapsed', next ? '1' : '0'); } catch { /* ignore */ }
+      rememberRailCollapsed(next);
       return next;
     });
   }

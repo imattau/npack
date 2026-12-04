@@ -4,7 +4,7 @@
 // npack daemon (`npack daemon --web`) from a random, authenticated loopback
 // port; this app only starts that daemon, shows its page and stops it again.
 
-const { app, BrowserWindow, dialog, shell, session } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, shell, session } = require('electron')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -93,6 +93,48 @@ function stopDaemon() {
   if (daemon && daemon.exitCode === null) daemon.kill('SIGTERM')
 }
 
+/**
+ * Small, non-secret GUI preferences (currently only the sidebar state).
+ *
+ * The store page is served from a new random loopback port on every launch, so
+ * its localStorage is a different origin each time. Persisting here, in the
+ * app's userData directory, is what makes a preference survive a restart.
+ */
+function guiSettingsPath() {
+  return path.join(app.getPath('userData'), 'gui-settings.json')
+}
+
+function readGuiSettings() {
+  try {
+    const value = JSON.parse(fs.readFileSync(guiSettingsPath(), 'utf8'))
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeGuiSettings(settings) {
+  try {
+    const file = guiSettingsPath()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const temporary = `${file}.${process.pid}.tmp`
+    fs.writeFileSync(temporary, JSON.stringify(settings, null, 2))
+    fs.renameSync(temporary, file)
+  } catch (error) {
+    // A preference that cannot be saved must never stop the window from opening.
+    console.warn('npack: could not save GUI settings:', error.message)
+  }
+}
+
+// Synchronous read so the first paint already has the right sidebar width,
+// and an asynchronous write because nothing waits for a preference save.
+ipcMain.on('npack-gui:get-rail-collapsed', (event) => {
+  event.returnValue = readGuiSettings().railCollapsed === true
+})
+ipcMain.on('npack-gui:set-rail-collapsed', (_event, collapsed) => {
+  writeGuiSettings({ ...readGuiSettings(), railCollapsed: collapsed === true })
+})
+
 function createWindow(launchUrl) {
   const origin = new URL(launchUrl).origin
   const window = new BrowserWindow({
@@ -104,6 +146,7 @@ function createWindow(launchUrl) {
     backgroundColor: '#14161a',
     autoHideMenuBar: true,
     webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
