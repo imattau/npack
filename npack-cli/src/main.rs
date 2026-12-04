@@ -31,7 +31,11 @@ const REVOCATION_KIND: u16 = 9901;
 const PROTOCOL_VERSION: &str = "1";
 const NETWORK_TIMEOUT_SECS: u64 = 15;
 
-type ServiceBackup = (PathBuf, Option<(Vec<u8>, fs::Permissions)>);
+/// A file a post-install action may replace or create: the previous contents
+/// when it existed, or `None` when the action created it (so rollback removes
+/// it). Used for systemd units and for the caches `compile-schemas` and
+/// `update-mime-database` write.
+type FileBackup = (PathBuf, Option<(Vec<u8>, fs::Permissions)>);
 
 /// A stderr status line that animates when stderr is a terminal and falls
 /// back to today's plain `eprint!`/`eprintln!` pair otherwise, so piped
@@ -208,6 +212,11 @@ struct TrustConfig {
 struct InstallConfig {
     #[serde(default)]
     user: bool,
+    /// The platform this machine is (for example `omamobile`). Releases that
+    /// name a different platform are skipped during resolve/update; releases
+    /// with no `platform` tags stay eligible.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -438,6 +447,8 @@ enum Command {
             help = "Only show this artifact kind (e.g. nix-recipe, or package for ordinary packages)"
         )]
         kind: Option<String>,
+        #[arg(long, help = "Only releases that name this platform (e.g. omamobile)")]
+        platform: Option<String>,
         #[arg(
             long,
             help = "Query relays directly for this search only, without touching the local catalogue"
@@ -639,6 +650,11 @@ enum Command {
             help = "Pin to this exact release event ID"
         )]
         release: Option<String>,
+        #[arg(
+            long,
+            help = "Platform this machine is (e.g. omamobile); defaults to [install].platform"
+        )]
+        platform: Option<String>,
         #[arg(long = "relay", help = "Relay URL to query; repeatable")]
         relays: Vec<String>,
         #[arg(
@@ -724,6 +740,11 @@ enum Command {
             help = "Runtime capability this install may grant (e.g. service-manager); repeatable"
         )]
         allowed_capabilities: Vec<String>,
+        #[arg(
+            long,
+            help = "Platform this machine is (e.g. omamobile); defaults to [install].platform"
+        )]
+        platform: Option<String>,
         #[arg(long, help = "Report available updates without installing them")]
         check: bool,
         #[arg(
@@ -750,6 +771,11 @@ enum Command {
         os: Option<String>,
         #[arg(long, help = "Target architecture; defaults to the host architecture")]
         arch: Option<String>,
+        #[arg(
+            long,
+            help = "Platform this machine is (e.g. omamobile); defaults to [install].platform"
+        )]
+        platform: Option<String>,
         #[arg(
             long = "trusted-publisher",
             help = "Hex pubkey to trust for this operation; repeatable"
@@ -934,6 +960,10 @@ struct Manifest {
     arch: String,
     #[serde(default = "default_format")]
     format: String,
+    /// Platforms this release targets, from repeatable `platform` tags (for
+    /// example `omamobile`). Empty means no claim beyond `os`/`arch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    platforms: Vec<String>,
     /// Optional artifact kind (e.g. `nix-recipe`). Absent or `package` means
     /// an ordinary installable package; any other kind is metadata-only and
     /// is consumed through `npack resolve` by an external tool, never installed.
@@ -1043,6 +1073,7 @@ struct ResolvedRelease {
     os: String,
     arch: String,
     format: String,
+    platforms: Vec<String>,
     kind: Option<String>,
     fork_of: Option<ForkOf>,
     artifact_urls: Vec<String>,
@@ -1185,6 +1216,7 @@ async fn main() -> Result<()> {
                     locked,
                     offline,
                     allowed_capabilities,
+                    None,
                     &config,
                     None,
                 )
@@ -1314,6 +1346,7 @@ async fn main() -> Result<()> {
             pubkey,
             refresh,
             kind,
+            platform,
             no_cache,
             store,
             category,
@@ -1343,6 +1376,7 @@ async fn main() -> Result<()> {
                 refresh,
                 no_cache,
                 kind.as_deref(),
+                platform.as_deref(),
                 &options,
                 &root,
                 json,
@@ -1503,6 +1537,7 @@ async fn main() -> Result<()> {
             package,
             output,
             release,
+            platform,
             relays,
             servers,
             trusted_publishers,
@@ -1520,6 +1555,7 @@ async fn main() -> Result<()> {
                 pubkey,
                 fork_as,
                 name,
+                platform,
                 &config,
             )
             .await?
@@ -1541,11 +1577,13 @@ async fn main() -> Result<()> {
             locked,
             offline,
             allowed_capabilities,
+            platform,
             check,
             notify,
         } => {
             if check && notify {
-                notify_updates_command(package, relays, store, user, system, &config).await?
+                notify_updates_command(package, relays, store, user, system, platform, &config)
+                    .await?
             } else if check {
                 check_updates_command(
                     package,
@@ -1555,6 +1593,7 @@ async fn main() -> Result<()> {
                     system,
                     trusted_publishers,
                     pubkey,
+                    platform,
                     &config,
                 )
                 .await?
@@ -1573,6 +1612,7 @@ async fn main() -> Result<()> {
                     locked,
                     offline,
                     allowed_capabilities,
+                    platform,
                     &config,
                     None,
                 )
@@ -1587,6 +1627,7 @@ async fn main() -> Result<()> {
                     trusted_publishers,
                     pubkey,
                     allowed_capabilities,
+                    platform,
                     &config,
                 )
                 .await?
@@ -1598,6 +1639,7 @@ async fn main() -> Result<()> {
             relays,
             os,
             arch,
+            platform,
             trusted_publishers,
             pubkey,
             lockfile,
@@ -1611,6 +1653,7 @@ async fn main() -> Result<()> {
                 relays,
                 os,
                 arch,
+                platform,
                 trusted_publishers,
                 pubkey,
                 lockfile,
@@ -1712,6 +1755,7 @@ async fn install_remote_command(
     locked: bool,
     offline: bool,
     allowed_capabilities: Vec<String>,
+    platform: Option<String>,
     config: &Config,
     control: Option<Arc<TransactionControl>>,
 ) -> Result<()> {
@@ -1723,6 +1767,7 @@ async fn install_remote_command(
     let trusted_publishers = configured_publishers(trusted_publishers, config)?;
     let servers = configured_servers(servers, config)?;
     let pubkey = pubkey.or_else(|| config.identity.pubkey.clone());
+    let platform = platform.or_else(|| config.install.platform.clone());
     let locked_packages = if locked || offline {
         Some(load_lockfile(
             lockfile
@@ -1750,6 +1795,7 @@ async fn install_remote_command(
             locked_packages: locked_packages.as_ref(),
             blossom_servers: &servers,
             allowed_capabilities: &allowed_capabilities,
+            platform: platform.as_deref(),
             offline,
             control,
         },
@@ -1768,6 +1814,7 @@ async fn update_all_command(
     trusted_publishers: Vec<String>,
     pubkey: Option<String>,
     allowed_capabilities: Vec<String>,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     let use_user = user || (!system && config.install.user);
@@ -1799,6 +1846,7 @@ async fn update_all_command(
             false,
             false,
             allowed_capabilities.clone(),
+            platform.clone(),
             config,
             None,
         )
@@ -1830,11 +1878,13 @@ async fn check_updates_command(
     system: bool,
     trusted_publishers: Vec<String>,
     pubkey: Option<String>,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     let relays = configured_relays(relays, config)?;
     let trusted_publishers = configured_publishers(trusted_publishers, config)?;
     let pubkey = pubkey.or_else(|| config.identity.pubkey.clone());
+    let platform = platform.or_else(|| config.install.platform.clone());
     let use_user = user || (!system && config.install.user);
     let root = install_paths(store.as_deref(), use_user).0;
     let package_filter = package.clone();
@@ -1867,6 +1917,7 @@ async fn check_updates_command(
             requirement.as_deref(),
             &trusted_publishers,
             installed_match,
+            platform.as_deref(),
         )
         .await
         .map(usize::from)
@@ -1891,6 +1942,7 @@ async fn check_updates_command(
                     Some(&requirement),
                     &trusted_publishers,
                     Some(package),
+                    platform.as_deref(),
                 )
                 .await
                 {
@@ -2071,6 +2123,7 @@ async fn notify_updates_command(
     store: Option<PathBuf>,
     user: bool,
     system: bool,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     let store = store.or_else(|| system.then(default_system_store));
@@ -2083,6 +2136,7 @@ async fn notify_updates_command(
             relay: relays,
             user: use_user,
             store,
+            platform,
             ..CheckUpdatesParams::default()
         },
     )
@@ -2121,6 +2175,7 @@ async fn notify_updates_command(
 
 /// Checks a single package for an available update and prints its status.
 /// Returns `true` when a newer verified release exists.
+#[allow(clippy::too_many_arguments)]
 async fn check_single_update(
     client: &Client,
     root: &Path,
@@ -2129,6 +2184,7 @@ async fn check_single_update(
     requirement: Option<&str>,
     trusted_publishers: &[String],
     installed: Option<&InstalledPackage>,
+    platform: Option<&str>,
 ) -> Result<bool> {
     let reference = installed.map_or_else(
         || {
@@ -2149,6 +2205,7 @@ async fn check_single_update(
         None,
         OS,
         ARCH,
+        platform,
     )
     .await
     {
@@ -2303,6 +2360,7 @@ fn init_package(
         os: os.into(),
         arch: arch.into(),
         format: "npk".into(),
+        platforms: vec![],
         kind,
         fork_of,
         runtime_requires: vec![],
@@ -2384,11 +2442,13 @@ async fn unpack_command(
     pubkey: Option<String>,
     fork_as: Option<String>,
     new_name: Option<String>,
+    platform: Option<String>,
     config: &Config,
 ) -> Result<()> {
     if output.exists() && output.read_dir()?.next().is_some() {
         bail!("output directory {} is not empty", output.display());
     }
+    let platform = platform.or_else(|| config.install.platform.clone());
     let release = release
         .map(|id| {
             id.parse::<EventId>()
@@ -2437,6 +2497,7 @@ async fn unpack_command(
             None,
             OS,
             ARCH,
+            platform.as_deref(),
         )
         .await
     };
@@ -2499,6 +2560,7 @@ async fn unpack_command(
             os: resolved.os.clone(),
             arch: resolved.arch.clone(),
             format: resolved.format.clone(),
+            platforms: resolved.platforms.clone(),
             kind: resolved.kind.clone(),
             fork_of: None,
             runtime_requires: resolved.runtime_requires.clone(),
@@ -3039,6 +3101,8 @@ struct InstallRefOptions<'a> {
     locked_packages: Option<&'a Lockfile>,
     blossom_servers: &'a [String],
     allowed_capabilities: &'a [String],
+    /// The platform this machine is; releases naming another are skipped.
+    platform: Option<&'a str>,
     offline: bool,
     /// Cancellation is checked at the start of processing each package in
     /// the dependency graph; never mid-download or mid-install of a package
@@ -3063,6 +3127,7 @@ async fn install_ref(
         locked_packages,
         blossom_servers,
         allowed_capabilities,
+        platform,
         offline,
         control,
     } = options;
@@ -3093,6 +3158,7 @@ async fn install_ref(
         visiting: Vec::new(),
         installed: Vec::new(),
         selected: HashMap::new(),
+        platform,
         offline,
         control,
     };
@@ -3335,6 +3401,7 @@ struct ResolverState<'a> {
     visiting: Vec<String>,
     installed: Vec<String>,
     selected: HashMap<String, Manifest>,
+    platform: Option<&'a str>,
     offline: bool,
     control: Option<Arc<TransactionControl>>,
 }
@@ -3482,6 +3549,7 @@ async fn fetch_verified_release(
     locked_package: Option<&LockedPackage>,
     target_os: &str,
     target_arch: &str,
+    target_platform: Option<&str>,
 ) -> Result<Event> {
     // Ask the relay only for the wanted publisher's releases when known: an
     // unfiltered query returns just the newest 500 events of everything, so on
@@ -3503,6 +3571,7 @@ async fn fetch_verified_release(
         locked_package,
         target_os,
         target_arch,
+        target_platform,
     )
     .with_context(|| format!("no verified release found for {name}"))
 }
@@ -3521,6 +3590,7 @@ fn select_release(
     locked_package: Option<&LockedPackage>,
     target_os: &str,
     target_arch: &str,
+    target_platform: Option<&str>,
 ) -> Option<Event> {
     // Cheap string checks first and the signature last: every filter is a pure
     // predicate, so the order does not change the result, but verifying every
@@ -3530,6 +3600,7 @@ fn select_release(
         .into_iter()
         .filter(|event| tag_value(event, "name") == Some(name))
         .filter(|event| release_matches_target(event, target_os, target_arch))
+        .filter(|event| release_matches_platform(event, target_platform))
         .filter(|event| publisher.is_none_or(|publisher| event.pubkey.to_hex() == publisher))
         .filter(|event| {
             trusted_publishers.is_empty()
@@ -3639,6 +3710,7 @@ async fn resolve_release(
     locked_package: Option<&LockedPackage>,
     target_os: &str,
     target_arch: &str,
+    target_platform: Option<&str>,
 ) -> Result<ResolvedRelease> {
     let release = fetch_verified_release(
         client,
@@ -3649,6 +3721,7 @@ async fn resolve_release(
         locked_package,
         target_os,
         target_arch,
+        target_platform,
     )
     .await?;
     finish_resolved_release(client, root, release, trusted_publishers).await
@@ -3755,6 +3828,7 @@ fn resolve_release_locally(
     trusted_publishers: &[String],
     target_os: &str,
     target_arch: &str,
+    target_platform: Option<&str>,
 ) -> Option<ResolvedRelease> {
     let catalogue = load_catalogue(catalogue_root).ok().flatten()?;
     let revoked = revocation_pairs(&catalogue.revocations);
@@ -3768,6 +3842,7 @@ fn resolve_release_locally(
         None,
         target_os,
         target_arch,
+        target_platform,
     )?;
     let artifact_id = tag_value(&release, "artifact")?.parse::<EventId>().ok()?;
     let artifact_event = load_cached_artifact(root, artifact_id).ok()?;
@@ -3801,6 +3876,7 @@ fn build_resolved_release(
         os: manifest.os,
         arch: manifest.arch,
         format: manifest.format,
+        platforms: manifest.platforms,
         kind: manifest.kind,
         fork_of: manifest.fork_of,
         artifact_urls,
@@ -3830,6 +3906,7 @@ struct ResolveClosureState<'a> {
     locked_packages: Option<&'a Lockfile>,
     target_os: &'a str,
     target_arch: &'a str,
+    platform: Option<&'a str>,
     visiting: Vec<String>,
     resolved: Vec<ResolvedRelease>,
 }
@@ -3911,6 +3988,7 @@ fn resolve_dependency_closure<'a, 'b>(
             locked_package,
             state.target_os,
             state.target_arch,
+            state.platform,
         )
         .await?;
         let dependencies = resolved.dependencies.clone();
@@ -3936,6 +4014,7 @@ async fn resolve_command(
     relays: Vec<String>,
     os: Option<String>,
     arch: Option<String>,
+    platform: Option<String>,
     trusted_publishers: Vec<String>,
     pubkey: Option<String>,
     lockfile: Option<PathBuf>,
@@ -3952,6 +4031,7 @@ async fn resolve_command(
         .transpose()?;
     let target_os = os.unwrap_or_else(|| OS.to_owned());
     let target_arch = arch.unwrap_or_else(|| ARCH.to_owned());
+    let platform = platform.or_else(|| config.install.platform.clone());
     let relays = configured_relays(relays, config)?;
     let trusted_publishers = configured_publishers(trusted_publishers, config)?;
     let pubkey = pubkey.or_else(|| config.identity.pubkey.clone());
@@ -3980,6 +4060,7 @@ async fn resolve_command(
             locked_packages: lockfile_data.as_ref(),
             target_os: &target_os,
             target_arch: &target_arch,
+            platform: platform.as_deref(),
             visiting: Vec::new(),
             resolved: Vec::new(),
         };
@@ -4025,6 +4106,7 @@ async fn resolve_command(
                 locked_package,
                 &target_os,
                 &target_arch,
+                platform.as_deref(),
             )
             .await
         };
@@ -4151,6 +4233,7 @@ fn install_remote_package<'a, 'b>(
                 locked_package,
                 OS,
                 ARCH,
+                state.platform,
             )
             .await?
         };
@@ -4300,10 +4383,61 @@ fn tag_value<'a>(event: &'a Event, kind: &str) -> Option<&'a str> {
         .and_then(Tag::content)
 }
 
+/// Every value of a repeatable tag, trimmed and lower-cased.
+fn tag_values(event: &Event, kind: &str) -> Vec<String> {
+    event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == kind)
+        .filter_map(Tag::content)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// A release's `platform` tags, validated. A platform is a lower-case
+/// identifier (`omamobile`, `omarchy`); unknown ones are kept, so a newer
+/// publisher can name one this client does not know yet.
+fn parse_platforms(event: &Event) -> Result<Vec<String>> {
+    let mut platforms = Vec::new();
+    for tag in event.tags.iter().filter(|tag| tag.kind() == "platform") {
+        let value = tag
+            .content()
+            .context("release event has a platform tag with no value")?
+            .trim()
+            .to_ascii_lowercase();
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("invalid platform tag in release event: {value}");
+        }
+        if !platforms.contains(&value) {
+            platforms.push(value);
+        }
+    }
+    Ok(platforms)
+}
+
 fn release_matches_target(event: &Event, target_os: &str, target_arch: &str) -> bool {
     let os = tag_value(event, "os").unwrap_or("any");
     let arch = tag_value(event, "arch").unwrap_or("any");
     (os == "any" || os == target_os) && (arch == "any" || arch == target_arch)
+}
+
+/// Whether a release can be used on `target`. A release that names platforms
+/// must name this one; a release with no `platform` tags is neutral and stays
+/// eligible, so packages that never claimed a platform still install.
+fn release_matches_platform(event: &Event, target: Option<&str>) -> bool {
+    let Some(target) = target else {
+        return true;
+    };
+    let claimed = tag_values(event, "platform");
+    claimed.is_empty()
+        || claimed
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(target))
 }
 
 async fn add_user_relays(client: &Client, user_pubkey: Option<&str>) -> Result<()> {
@@ -4580,6 +4714,7 @@ fn manifest_from_release(event: &Event, artifact: &Path, sha256: &str) -> Result
         validate_artifact_kind(kind)?;
     }
     let fork_of = parse_fork_of(event)?;
+    let platforms = parse_platforms(event)?;
     Ok(Manifest {
         app: AppMetadata {
             install_inputs,
@@ -4605,6 +4740,7 @@ fn manifest_from_release(event: &Event, artifact: &Path, sha256: &str) -> Result
         os: tag_value(event, "os").unwrap_or("any").into(),
         arch: tag_value(event, "arch").unwrap_or("any").into(),
         format: tag_value(event, "format").unwrap_or("opaque").into(),
+        platforms,
         kind,
         fork_of,
         runtime_requires,
@@ -4882,6 +5018,10 @@ struct SearchResult {
     version: String,
     sha256: String,
     content: String,
+    /// Platforms the release targets (`platform` tags), for example
+    /// `omamobile`; empty when it makes no claim.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    platforms: Vec<String>,
     kind: Option<String>,
     fork_of: Option<ForkOf>,
     /// Store-listing metadata (summary, categories, icon, ...), already
@@ -5024,6 +5164,7 @@ async fn search_releases(
     refresh: bool,
     no_cache: bool,
     kind: Option<&str>,
+    platform: Option<&str>,
     options: &SearchOptions,
     root: &Path,
     json_output: bool,
@@ -5040,6 +5181,14 @@ async fn search_releases(
     .await?
     .into_iter()
     .filter(|result| kind.is_none_or(|kind| result.kind.as_deref().unwrap_or("package") == kind))
+    .filter(|result| {
+        platform.is_none_or(|platform| {
+            result
+                .platforms
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(platform))
+        })
+    })
     .collect();
     let results = apply_search_options(matched, options);
     if json_output {
@@ -5188,6 +5337,7 @@ async fn search_matching_releases(
                 version: version.to_owned(),
                 sha256: tag_value(&event, "x").unwrap_or_default().to_owned(),
                 content: event.content.clone(),
+                platforms: tag_values(&event, "platform"),
                 kind: tag_value(&event, "kind").map(str::to_owned),
                 fork_of: parse_fork_of(&event).ok().flatten(),
                 app: Some(AppListing::from_app(&app_metadata_from_event(&event)))
@@ -7409,6 +7559,10 @@ struct SearchParams {
     /// Only releases whose os/arch fit this machine.
     #[serde(default)]
     host_only: bool,
+    /// Only releases that name this platform (`platform` tags), for example
+    /// `omamobile`. Empty releases never match a filter.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 /// Runs the catalogue search and the trust/host filters. Category, order and
@@ -7444,6 +7598,14 @@ async fn daemon_search_results(
     }
     if params.host_only {
         results.retain(|result| result.compatible);
+    }
+    if let Some(platform) = params.platform.as_deref() {
+        results.retain(|result| {
+            result
+                .platforms
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(platform))
+        });
     }
     Ok(results)
 }
@@ -7630,6 +7792,9 @@ struct GetPackageParams {
     /// Skip the local catalogue and ask the relays, as an install must.
     #[serde(default)]
     live: bool,
+    /// Platform this machine is; releases naming another are skipped.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn daemon_get_package(
@@ -7654,6 +7819,10 @@ async fn daemon_get_package(
     let root = install_paths(params.store.as_deref(), use_user).0;
     let os = params.os.as_deref().unwrap_or(OS);
     let arch = params.arch.as_deref().unwrap_or(ARCH);
+    let platform = params
+        .platform
+        .clone()
+        .or_else(|| config.install.platform.clone());
     let local = if params.live {
         None
     } else {
@@ -7663,6 +7832,7 @@ async fn daemon_get_package(
         let (root, name, publisher) = (root.clone(), name.to_owned(), publisher.clone());
         let (requirement, trusted) = (params.requirement.clone(), trusted_publishers.clone());
         let (os, arch) = (os.to_owned(), arch.to_owned());
+        let platform = platform.clone();
         tokio::task::spawn_blocking(move || {
             resolve_release_locally(
                 &catalogue_root,
@@ -7673,6 +7843,7 @@ async fn daemon_get_package(
                 &trusted,
                 &os,
                 &arch,
+                platform.as_deref(),
             )
         })
         .await?
@@ -7695,6 +7866,7 @@ async fn daemon_get_package(
             None,
             os,
             arch,
+            platform.as_deref(),
         )
         .await;
         client.disconnect().await;
@@ -7772,6 +7944,9 @@ struct InstallParams {
     /// without adding them to the trust list.
     #[serde(default)]
     trust_once: Vec<String>,
+    /// Platform this machine is; releases naming another are skipped.
+    #[serde(default)]
+    platform: Option<String>,
     /// Per-install values keyed by install-input id. Kept only in memory.
     #[serde(default)]
     install_values: serde_json::Map<String, serde_json::Value>,
@@ -7965,6 +8140,7 @@ async fn daemon_install_sync(
             "user": params.user,
             "store": params.store.clone(),
             "live": true,
+            "platform": params.platform.clone(),
         }),
     )
     .await?;
@@ -7989,6 +8165,7 @@ async fn daemon_install_sync(
         false,
         false,
         params.allow_capability,
+        params.platform,
         config,
         control,
     )
@@ -8050,6 +8227,9 @@ struct UpdateParams {
     store: Option<PathBuf>,
     #[serde(default)]
     allow_capability: Vec<String>,
+    /// Platform this machine is; releases naming another are skipped.
+    #[serde(default)]
+    platform: Option<String>,
     /// Run in the background and return `{"transaction_id": N}` immediately
     /// instead of waiting for every package to finish updating.
     #[serde(default, rename = "async")]
@@ -8121,6 +8301,7 @@ async fn daemon_update_sync(
             false,
             false,
             params.allow_capability.clone(),
+            params.platform.clone(),
             config,
             control.clone(),
         )
@@ -8227,6 +8408,9 @@ struct CheckUpdatesParams {
     user: bool,
     #[serde(default)]
     store: Option<PathBuf>,
+    /// Platform this machine is; releases naming another are skipped.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn daemon_check_updates(
@@ -8249,6 +8433,10 @@ async fn check_updates_core(
 ) -> Result<Vec<UpdateStatus>> {
     let relays = configured_relays(params.relay, config)?;
     let trusted_publishers = configured_publishers(params.trusted_publisher, config)?;
+    let platform = params
+        .platform
+        .clone()
+        .or_else(|| config.install.platform.clone());
     let use_user = params.user || config.install.user;
     let root = install_paths(params.store.as_deref(), use_user).0;
     let mut installed = installed_packages(Some(&root))?;
@@ -8272,7 +8460,7 @@ async fn check_updates_core(
     // person with no catalogue yet falls back to asking the relays directly.
     let catalogue_root = params.store.clone().unwrap_or_else(default_store);
     if let Some(catalogue) = load_catalogue(&catalogue_root)? {
-        let mut statuses = catalogue_updates(&catalogue, &installed, OS, ARCH);
+        let mut statuses = catalogue_updates(&catalogue, &installed, OS, ARCH, platform.as_deref());
         // Best effort: fresher revocations than the catalogue holds.
         let mut revocations = catalogue.revocations.clone();
         let client = Client::default();
@@ -8307,6 +8495,7 @@ async fn check_updates_core(
             None,
             OS,
             ARCH,
+            platform.as_deref(),
         )
         .await
         {
@@ -8356,6 +8545,7 @@ fn catalogue_updates(
     installed: &[InstalledPackage],
     target_os: &str,
     target_arch: &str,
+    target_platform: Option<&str>,
 ) -> Vec<UpdateStatus> {
     let revoked = revocation_pairs(&catalogue.revocations);
     installed
@@ -8372,6 +8562,7 @@ fn catalogue_updates(
                 .filter(|event| tag_value(event, "name") == Some(package.name.as_str()))
                 .filter(|event| matches!(tag_value(event, "kind"), None | Some("package")))
                 .filter(|event| release_matches_target(event, target_os, target_arch))
+                .filter(|event| release_matches_platform(event, target_platform))
                 .filter(|event| event.verify().is_ok() && release_event_is_v1(event))
                 .filter(|event| {
                     !revoked
@@ -8494,6 +8685,7 @@ fn verify_release_event(event: &Event, manifest: &Manifest) -> Result<()> {
         || event_manifest.conflicts != manifest.conflicts
         || event_manifest.runtime_requires != manifest.runtime_requires
         || event_manifest.provides != manifest.provides
+        || event_manifest.platforms != manifest.platforms
         || event_manifest.post_install != manifest.post_install
         || event_manifest.artifact_event != manifest.artifact_event
         || event_manifest.repo != manifest.repo
@@ -8556,6 +8748,19 @@ fn release_event_is_v1(event: &Event) -> bool {
         && ["d", "name", "version", "os", "arch", "format", "artifact"]
             .iter()
             .all(|kind| tag_value(event, kind).is_some())
+        && event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "platform")
+            .all(|tag| {
+                tag.content().is_some_and(|value| {
+                    let value = value.trim().to_ascii_lowercase();
+                    !value.is_empty()
+                        && value
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
+            })
 }
 
 fn revocation_event_is_v1(event: &Event) -> bool {
@@ -8677,6 +8882,9 @@ fn sign_release_event(manifest: &Manifest, secret_hex: &str, created_at: u64) ->
     }
     for provided in &manifest.provides {
         tags.push(vec!["provides".into(), provided.clone()]);
+    }
+    for platform in &manifest.platforms {
+        tags.push(vec!["platform".into(), platform.clone()]);
     }
     for action in &manifest.post_install {
         tags.push(vec![
@@ -10374,7 +10582,7 @@ fn run_post_install(
     validate_post_install_actions(actions, allowed_capabilities)?;
     let mut created = Vec::new();
     let mut created_directories = Vec::new();
-    let mut service_backups: Vec<ServiceBackup> = Vec::new();
+    let mut file_backups: Vec<FileBackup> = Vec::new();
     for action in actions {
         let result = (|| -> Result<()> {
             match action.action.as_str() {
@@ -10384,6 +10592,23 @@ fn run_post_install(
                         fs::create_dir_all(&destination)?;
                         created_directories.push(destination);
                     }
+                }
+                "compile-schemas" | "update-mime-database" => {
+                    let directory = prefix.join(&action.path);
+                    let (program, cache_name) = if action.action == "compile-schemas" {
+                        ("glib-compile-schemas", "gschemas.compiled")
+                    } else {
+                        ("update-mime-database", "mime.cache")
+                    };
+                    let cache = directory.join(cache_name);
+                    // Record the cache before running the tool so a failure
+                    // halfway through restores (or removes) it too. It is a
+                    // shared cache, not a package-owned file, so it is not
+                    // added to `created`: uninstalling the package leaves the
+                    // cache for the other packages that read it.
+                    let backup = backup_post_install_file(&cache)?;
+                    file_backups.push((cache, backup));
+                    run_post_install_tool(program, &directory)?;
                 }
                 "register-service" => {
                     let source = prefix.join(&action.path);
@@ -10401,19 +10626,9 @@ fn run_post_install(
                     }
                     .join(source.file_name().context("service path has no filename")?);
                     fs::create_dir_all(destination.parent().unwrap())?;
-                    let backup = match fs::symlink_metadata(&destination) {
-                        Ok(metadata) if metadata.file_type().is_file() => {
-                            Some((fs::read(&destination)?, metadata.permissions()))
-                        }
-                        Ok(_) => bail!(
-                            "service destination is not a regular file: {}",
-                            destination.display()
-                        ),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                        Err(error) => return Err(error.into()),
-                    };
+                    file_backups
+                        .push((destination.clone(), backup_post_install_file(&destination)?));
                     atomic_copy_service(&source, &destination)?;
-                    service_backups.push((destination.clone(), backup));
                     created.push(destination);
                 }
                 _ => bail!("unsupported post-install action: {}", action.action),
@@ -10421,11 +10636,44 @@ fn run_post_install(
             Ok(())
         })();
         if let Err(error) = result {
-            rollback_post_install(&created, &created_directories, &service_backups)?;
+            rollback_post_install(&created, &created_directories, &file_backups)?;
             return Err(error);
         }
     }
     Ok(created)
+}
+
+/// Reads a file a post-install action may replace. `None` means it did not
+/// exist, so rollback removes whatever the action wrote.
+fn backup_post_install_file(path: &Path) -> Result<Option<(Vec<u8>, fs::Permissions)>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            Ok(Some((fs::read(path)?, metadata.permissions())))
+        }
+        Ok(_) => bail!(
+            "post-install path is not a regular file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn run_post_install_tool(program: &str, directory: &Path) -> Result<()> {
+    if !directory.is_dir() {
+        bail!(
+            "{program} directory does not exist: {}",
+            directory.display()
+        );
+    }
+    let status = std::process::Command::new(program)
+        .arg(directory)
+        .status()
+        .with_context(|| format!("running {program} (is it installed?)"))?;
+    if !status.success() {
+        bail!("{program} failed for {}: {status}", directory.display());
+    }
+    Ok(())
 }
 
 fn atomic_copy_service(source: &Path, destination: &Path) -> Result<()> {
@@ -10449,17 +10697,24 @@ fn atomic_copy_service(source: &Path, destination: &Path) -> Result<()> {
 fn rollback_post_install(
     created: &[PathBuf],
     created_directories: &[PathBuf],
-    service_backups: &[ServiceBackup],
+    file_backups: &[FileBackup],
 ) -> Result<()> {
     for path in created.iter().rev() {
         if path.exists() || fs::symlink_metadata(path).is_ok() {
             fs::remove_file(path)?;
         }
     }
-    for (path, backup) in service_backups.iter().rev() {
-        if let Some((contents, permissions)) = backup {
-            fs::write(path, contents)?;
-            fs::set_permissions(path, permissions.clone())?;
+    for (path, backup) in file_backups.iter().rev() {
+        match backup {
+            Some((contents, permissions)) => {
+                fs::write(path, contents)?;
+                fs::set_permissions(path, permissions.clone())?;
+            }
+            None => {
+                if path.exists() || fs::symlink_metadata(path).is_ok() {
+                    fs::remove_file(path)?;
+                }
+            }
         }
     }
     for directory in created_directories.iter().rev() {
@@ -10478,21 +10733,21 @@ fn validate_post_install_actions(
     allowed_capabilities: &[String],
 ) -> Result<()> {
     for action in actions {
-        let capability = if action.action == "create-directory" {
-            "filesystem:install-prefix"
-        } else if action.action == "register-service" {
-            "service-manager"
-        } else {
-            action.action.as_str()
+        let capability = match action.action.as_str() {
+            // Package-local actions write only under the install prefix.
+            "create-directory" | "compile-schemas" | "update-mime-database" => None,
+            "register-service" => Some("service-manager"),
+            other => bail!("unsupported post-install action: {other}"),
         };
-        if action.action != "create-directory"
+        if let Some(capability) = capability
             && !allowed_capabilities
                 .iter()
                 .any(|allowed| allowed == capability)
         {
             bail!("post-install action requires capability: {capability}");
         }
-        if action.path.is_absolute()
+        if action.path.as_os_str().is_empty()
+            || action.path.is_absolute()
             || action
                 .path
                 .components()
@@ -10508,9 +10763,6 @@ fn validate_post_install_actions(
                 != Some("service")
         {
             bail!("register-service requires a .service file");
-        }
-        if action.action != "create-directory" && action.action != "register-service" {
-            bail!("unsupported post-install action: {}", action.action);
         }
     }
     Ok(())
@@ -12308,6 +12560,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12351,6 +12604,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12529,6 +12783,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12776,6 +13031,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12808,6 +13064,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "tar.zst".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12876,6 +13133,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "tar.zst".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -12883,6 +13141,176 @@ mod tests {
             post_install: vec![],
         };
         sign_release_event(&manifest, secret_hex, 1_700_000_000)
+    }
+
+    fn sample_release_event_with_platforms(
+        secret_hex: &str,
+        name: &str,
+        version: &str,
+        platforms: &[&str],
+    ) -> Result<Event> {
+        let manifest = Manifest {
+            app: AppMetadata::default(),
+            publisher: Keys::parse(secret_hex)?.public_key().to_hex(),
+            name: name.into(),
+            version: version.into(),
+            artifact: format!("{name}-{version}.tar.gz").into(),
+            sha256: "00".repeat(32),
+            dependencies: vec![],
+            conflicts: vec![],
+            artifact_event: Some("artifact-event-id".into()),
+            repo: None,
+            commit: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            format: "tar.zst".into(),
+            platforms: platforms.iter().map(|p| (*p).to_owned()).collect(),
+            kind: None,
+            fork_of: None,
+            runtime_requires: vec![],
+            provides: vec![],
+            post_install: vec![],
+        };
+        sign_release_event(&manifest, secret_hex, 1_700_000_000)
+    }
+
+    #[test]
+    fn select_release_prefers_the_target_platform_and_keeps_neutral_releases() -> Result<()> {
+        let secret = "11".repeat(32);
+        let releases = vec![
+            sample_release_event_with_platforms(&secret, "hello", "2.0.0", &["desktop"])?,
+            sample_release_event_with_platforms(&secret, "hello", "1.5.0", &["omamobile"])?,
+            sample_release_event(&secret, "hello", "1.2.0")?,
+        ];
+        let pick = |platform| {
+            select_release(
+                releases.clone(),
+                &[],
+                "hello",
+                None,
+                None,
+                &[],
+                None,
+                "linux",
+                "x86_64",
+                platform,
+            )
+        };
+        assert_eq!(
+            pick(Some("omamobile"))
+                .and_then(|event| tag_value(&event, "version").map(str::to_owned)),
+            Some("1.5.0".to_owned())
+        );
+        assert_eq!(
+            pick(Some("desktop")).and_then(|event| tag_value(&event, "version").map(str::to_owned)),
+            Some("2.0.0".to_owned())
+        );
+        assert_eq!(
+            pick(None).and_then(|event| tag_value(&event, "version").map(str::to_owned)),
+            Some("2.0.0".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_updates_skip_other_platforms_but_keep_neutral_releases() -> Result<()> {
+        let secret = "11".repeat(32);
+        let publisher = Keys::parse(&secret)?.public_key().to_hex();
+        let installed = |name: &str| InstalledPackage {
+            publisher: publisher.clone(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            sha256: "00".repeat(32),
+            artifact: PathBuf::from("artifact"),
+            dependencies: vec![],
+            conflicts: vec![],
+            files: vec![],
+            runtime_requires: vec![],
+            provides: vec![],
+        };
+        let catalogue = Catalogue {
+            created_at: 0,
+            releases: vec![
+                sample_release_event_with_platforms(&secret, "hello", "2.0.0", &["desktop"])?,
+                sample_release_event_with_platforms(&secret, "hello", "1.5.0", &["omamobile"])?,
+                sample_release_event_with_platforms(&secret, "neutral", "2.0.0", &[])?,
+            ],
+            revocations: vec![],
+        };
+        let statuses = catalogue_updates(
+            &catalogue,
+            &[installed("hello"), installed("neutral")],
+            "linux",
+            "x86_64",
+            Some("omamobile"),
+        );
+        assert_eq!(statuses[0].available_version.as_deref(), Some("1.5.0"));
+        assert_eq!(statuses[1].available_version.as_deref(), Some("2.0.0"));
+
+        let statuses = catalogue_updates(
+            &catalogue,
+            &[installed("hello")],
+            "linux",
+            "x86_64",
+            Some("desktop"),
+        );
+        assert_eq!(statuses[0].available_version.as_deref(), Some("2.0.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn platform_tags_round_trip_and_reject_bad_values() -> Result<()> {
+        let secret = "11".repeat(32);
+        let mut manifest = Manifest {
+            app: AppMetadata::default(),
+            publisher: Keys::parse(&secret)?.public_key().to_hex(),
+            name: "phone-app".into(),
+            version: "1.0.0".into(),
+            artifact: "phone-app.npk".into(),
+            sha256: "00".repeat(32),
+            dependencies: vec![],
+            conflicts: vec![],
+            artifact_event: Some("11".repeat(32)),
+            repo: None,
+            commit: None,
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            format: "npk".into(),
+            platforms: vec!["omamobile".into(), "omarchy".into()],
+            kind: None,
+            fork_of: None,
+            runtime_requires: vec![],
+            provides: vec![],
+            post_install: vec![],
+        };
+        let event = sign_release_event(&manifest, &secret, 1_700_000_000)?;
+        assert_eq!(
+            event
+                .tags
+                .iter()
+                .filter(|tag| tag.kind() == "platform")
+                .filter_map(Tag::content)
+                .collect::<Vec<_>>(),
+            ["omamobile", "omarchy"]
+        );
+        assert!(release_event_is_v1(&event));
+        let parsed = manifest_from_release(&event, Path::new("phone-app.npk"), &manifest.sha256)?;
+        assert_eq!(parsed.platforms, ["omamobile", "omarchy"]);
+        verify_release_event(&event, &manifest)?;
+
+        // A malformed platform tag makes the release invalid.
+        let mut bad = event.clone();
+        bad.tags.push(Tag::parse(vec![
+            "platform".to_owned(),
+            "not a platform!".to_owned(),
+        ])?);
+        assert!(!release_event_is_v1(&bad));
+        assert!(manifest_from_release(&bad, Path::new("phone-app.npk"), &manifest.sha256).is_err());
+
+        // A manifest whose platforms do not match the event is refused.
+        manifest.platforms = vec!["omamobile".into()];
+        assert!(verify_release_event(&event, &manifest).is_err());
+        Ok(())
     }
 
     #[test]
@@ -12921,6 +13349,7 @@ mod tests {
             &[installed("hello", "1.0.0"), installed("current", "1.0.0")],
             "linux",
             "x86_64",
+            None,
         );
         assert_eq!(statuses[0].available_version.as_deref(), Some("3.0.0"));
         assert_eq!(statuses[1].available_version, None);
@@ -12930,12 +13359,22 @@ mod tests {
             revocations: vec![sign_revocation_event(&v3, &secret, "bad", 1_700_000_001)?],
             ..catalogue
         };
-        let statuses =
-            catalogue_updates(&revoked, &[installed("hello", "1.0.0")], "linux", "x86_64");
+        let statuses = catalogue_updates(
+            &revoked,
+            &[installed("hello", "1.0.0")],
+            "linux",
+            "x86_64",
+            None,
+        );
         assert_eq!(statuses[0].available_version.as_deref(), Some("2.0.0"));
         // Nothing for a different platform.
-        let statuses =
-            catalogue_updates(&revoked, &[installed("hello", "1.0.0")], "macos", "aarch64");
+        let statuses = catalogue_updates(
+            &revoked,
+            &[installed("hello", "1.0.0")],
+            "macos",
+            "aarch64",
+            None,
+        );
         assert_eq!(statuses[0].available_version, None);
         Ok(())
     }
@@ -13056,6 +13495,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13094,6 +13534,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13138,6 +13579,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13169,6 +13611,7 @@ mod tests {
                 &[],
                 "linux",
                 "x86_64",
+                None,
             )
         };
 
@@ -13214,6 +13657,7 @@ mod tests {
                 None,
                 "linux",
                 "x86_64",
+                None,
             )
         };
         assert_eq!(
@@ -13240,6 +13684,7 @@ mod tests {
             os: "any".into(),
             arch: "any".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: kind.map(str::to_owned),
             fork_of: None,
             runtime_requires: vec![],
@@ -13422,6 +13867,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13460,6 +13906,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13489,6 +13936,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             artifact_urls: vec!["https://example.com/a".into()],
@@ -13527,6 +13975,7 @@ mod tests {
             os: "any".into(),
             arch: "any".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             artifact_urls: vec![],
@@ -13560,6 +14009,7 @@ mod tests {
             locked_packages: None,
             target_os: "any",
             target_arch: "any",
+            platform: None,
             visiting: vec!["pub/foo".into()],
             resolved: vec![],
         };
@@ -13581,6 +14031,7 @@ mod tests {
             locked_packages: None,
             target_os: "any",
             target_arch: "any",
+            platform: None,
             visiting: vec![],
             resolved: vec![sample_resolved_release("pub", "foo", "1.5.0")],
         };
@@ -13607,6 +14058,7 @@ mod tests {
             locked_packages: None,
             target_os: "any",
             target_arch: "any",
+            platform: None,
             visiting: vec![],
             resolved: vec![sample_resolved_release("pub", "foo", "1.5.0")],
         };
@@ -13637,6 +14089,7 @@ mod tests {
             locked_packages: Some(&lockfile),
             target_os: "any",
             target_arch: "any",
+            platform: None,
             visiting: vec![],
             resolved: vec![],
         };
@@ -13664,6 +14117,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13696,6 +14150,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13730,6 +14185,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13784,6 +14240,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: default_format(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13838,6 +14295,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "opaque".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -13963,6 +14421,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14148,6 +14607,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14176,6 +14636,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: "npk".into(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14306,6 +14767,7 @@ mod tests {
             os: default_os(),
             arch: default_arch(),
             format: default_format(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             runtime_requires: vec![],
@@ -14405,6 +14867,117 @@ mod tests {
 
         assert_eq!(fs::read(&service)?, b"old service");
         assert!(!created_directory.exists());
+        Ok(())
+    }
+
+    fn tool_available(program: &str) -> bool {
+        std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    #[test]
+    fn post_install_cache_actions_are_scoped() -> Result<()> {
+        let dir = tempdir()?;
+        for path in ["../escape", ""] {
+            let error = run_post_install(
+                &[PostInstallAction {
+                    action: "compile-schemas".into(),
+                    path: path.into(),
+                }],
+                dir.path(),
+                true,
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("unsafe post-install path"));
+        }
+        let error = run_post_install(
+            &[PostInstallAction {
+                action: "run-anything".into(),
+                path: "share".into(),
+            }],
+            dir.path(),
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported post-install action")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_install_cache_actions_run_their_tools() -> Result<()> {
+        if !tool_available("glib-compile-schemas") || !tool_available("update-mime-database") {
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let schemas = dir.path().join("share/glib-2.0/schemas");
+        fs::create_dir_all(&schemas)?;
+        fs::write(
+            schemas.join("io.npack.Test.gschema.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="io.npack.Test" path="/io/npack/Test/">
+    <key name="enabled" type="b">
+      <default>true</default>
+    </key>
+  </schema>
+</schemalist>
+"#,
+        )?;
+        let files = run_post_install(
+            &[PostInstallAction {
+                action: "compile-schemas".into(),
+                path: "share/glib-2.0/schemas".into(),
+            }],
+            dir.path(),
+            true,
+            &[],
+        )?;
+        // The compiled cache is shared, so it is not a package-owned file.
+        assert!(files.is_empty());
+        assert!(schemas.join("gschemas.compiled").is_file());
+
+        let mime = dir.path().join("share/mime");
+        fs::create_dir_all(mime.join("packages"))?;
+        fs::write(
+            mime.join("packages/io.npack.Test.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-npack-test">
+    <comment>npack test</comment>
+    <glob pattern="*.npktest"/>
+  </mime-type>
+</mime-info>
+"#,
+        )?;
+        let files = run_post_install(
+            &[PostInstallAction {
+                action: "update-mime-database".into(),
+                path: "share/mime".into(),
+            }],
+            dir.path(),
+            true,
+            &[],
+        )?;
+        assert!(files.is_empty());
+        assert!(mime.join("mime.cache").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_removes_a_cache_that_did_not_exist() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = dir.path().join("gschemas.compiled");
+        fs::write(&cache, b"partial")?;
+        rollback_post_install(&[], &[], &[(cache.clone(), None)])?;
+        assert!(!cache.exists());
         Ok(())
     }
 
@@ -14743,6 +15316,7 @@ mod tests {
             root: &root,
             prefix: &prefix,
             locked_packages: None,
+            platform: None,
             visiting: Vec::new(),
             installed: Vec::new(),
             selected: HashMap::new(),
@@ -15598,6 +16172,7 @@ mod tests {
             version: "1.0.0".into(),
             sha256: String::new(),
             content: String::new(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             app: (!categories.is_empty()).then(|| AppListing {
@@ -16385,6 +16960,7 @@ mod tests {
         keys: &Keys,
         name: &str,
         categories: &[&str],
+        platforms: &[&str],
         created_at: u64,
         os: &str,
     ) -> Result<Event> {
@@ -16398,17 +16974,32 @@ mod tests {
         manifest.sha256 = "ab".repeat(32);
         manifest.artifact_event = Some("11".repeat(32));
         manifest.os = os.into();
+        manifest.platforms = platforms.iter().map(|p| (*p).to_owned()).collect();
         sign_release_event(&manifest, &keys.secret_key().to_secret_hex(), created_at)
     }
 
     fn browse_catalogue(dir: &Path) -> Result<(Keys, Keys)> {
         let (alice, bob) = (Keys::generate(), Keys::generate());
         let releases = vec![
-            browse_release(&alice, "zebra", &["Utility", "Games"], 300, "any")?,
-            browse_release(&alice, "apple", &["utility"], 100, "any")?,
-            browse_release(&bob, "mango", &["Games"], 200, "any")?,
-            browse_release(&bob, "winonly", &["Utility"], 400, "plan9")?,
-            browse_release(&bob, "nolisting", &[], 500, "any")?,
+            browse_release(
+                &alice,
+                "zebra",
+                &["Utility", "Games"],
+                &["omamobile"],
+                300,
+                "any",
+            )?,
+            browse_release(&alice, "apple", &["utility"], &[], 100, "any")?,
+            browse_release(
+                &bob,
+                "mango",
+                &["Games"],
+                &["omamobile", "omarchy"],
+                200,
+                "any",
+            )?,
+            browse_release(&bob, "winonly", &["Utility"], &[], 400, "plan9")?,
+            browse_release(&bob, "nolisting", &[], &[], 500, "any")?,
         ];
         save_catalogue(
             dir,
@@ -16458,6 +17049,12 @@ mod tests {
             ["apple", "mango", "nolisting", "zebra"],
             "winonly is for another OS"
         );
+
+        // A platform filter keeps only releases that name it.
+        let phone = search(serde_json::json!({"platform": "omamobile", "sort": "name"}))?;
+        assert_eq!(names(&phone), ["mango", "zebra"]);
+        let desktop = search(serde_json::json!({"platform": "desktop"}))?;
+        assert!(names(&desktop).is_empty());
 
         let utility = search(serde_json::json!({"category": "UTILITY", "sort": "name"}))?;
         assert_eq!(
@@ -16920,6 +17517,7 @@ mod tests {
             version: "1.0.0".into(),
             sha256: String::new(),
             content: String::new(),
+            platforms: vec![],
             kind: None,
             fork_of: None,
             app: (!categories.is_empty()).then(|| AppListing {

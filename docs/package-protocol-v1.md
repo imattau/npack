@@ -104,6 +104,7 @@ Repeatable tags:
 | conflicts | name, requirement, or publisher, name, requirement |
 | requires | Runtime capability requirement |
 | provides | Runtime capability supplied by the package |
+| platform | Platform the release targets, a lower-case identifier such as `omamobile`; repeatable |
 | post-install | action, relative-path |
 | install-input | JSON-encoded install-input descriptor |
 | category | Store-listing category (see above) |
@@ -115,6 +116,11 @@ Singleton listing tags added after 0.5.0: `release-notes`, `support`,
 Unknown tags are ignored for forward compatibility. Required singleton tags
 must not be duplicated. Malformed dependency or post-install tags invalidate
 the release.
+
+Known post-install actions are `create-directory`, `compile-schemas`,
+`update-mime-database` and `register-service`. The first three are
+package-local; `register-service` is capability-gated. A client refuses an
+action it does not implement rather than silently skipping it.
 
 Install-input descriptors are signed release metadata. Each descriptor has
 `id`, a namespaced `value_type`, `required`, `sensitive`, optional

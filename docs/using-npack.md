@@ -278,10 +278,20 @@ The important fields are:
 | `dependencies` | Other npack packages and version requirements. |
 | `conflicts` | Packages that cannot coexist with this package. |
 | `os`, `arch` | Compatibility target, such as `linux` and `x86_64`, or `any`. |
+| `platforms` | Platforms the release targets, from repeatable `platform` tags (for example `omamobile`). Empty means no claim beyond `os`/`arch`. |
 | `runtime_requires` | Host capabilities needed by the package, such as ELF libraries. |
 | `provides` | Capabilities supplied to other packages. |
-| `post_install` | Declarative, capability-gated installation actions. |
+| `post_install` | Declarative installation actions (see below). |
 | `app` | Optional desktop-store metadata: `summary`, `description`, `homepage`, `license`, `categories`, `icon`, `screenshots`, `desktop_file`, `release_date`, `release_notes`, `support_url`. See [AppStream metadata](#appstream-metadata) below. |
+
+`post_install` actions are `create-directory`, `compile-schemas` (runs
+`glib-compile-schemas` on a prefix-relative schema directory),
+`update-mime-database` (runs `update-mime-database` on a prefix-relative MIME
+directory) and `register-service`. The first three only write under the
+install prefix; `register-service` additionally needs the `service-manager`
+capability. A failing tool fails the install and rolls back. The compiled
+schema and MIME caches are shared, so they are not recorded as package-owned
+files and are left in place when the package is removed.
 
 Packages may also set `app.install_inputs` to an array of install-time input
 descriptors. Each has an identifier, a namespaced `value_type`, `required`,
@@ -460,6 +470,7 @@ Releases that publish a store listing can be browsed by category:
 npack categories                                  # "Utility (12)", most populous first
 npack search "" --category utility --sort name    # an empty query matches everything
 npack search "" --sort recent --limit 20          # newest releases first
+npack search "" --platform omamobile              # only releases that name the platform
 ```
 
 `npack categories` lists the categories in the catalogue with the number of
@@ -784,18 +795,18 @@ Supported methods, mirroring the CLI operations above:
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `Search` | `query` (empty matches everything), `relay[]`, `trusted_publisher[]`, `pubkey`, `refresh`, `no_cache`, `include_untrusted`, `category`, `sort` (`name` or `recent`), `limit`, `offset`, `only_trusted`, `host_only` | Array of matching releases, each with `trust` (`"trusted"` or `"unknown"`), `npub`, `published_at` and `compatible` (whether its os/arch fit this machine). With `include_untrusted` the trust list does not filter results. `only_trusted` keeps only publishers in the daemon's trust list (an empty list trusts no one); `host_only` keeps only compatible releases; `category` is case-insensitive. Filters apply before `sort`, `offset` and `limit`. |
+| `Search` | `query` (empty matches everything), `relay[]`, `trusted_publisher[]`, `pubkey`, `refresh`, `no_cache`, `include_untrusted`, `category`, `platform`, `sort` (`name` or `recent`), `limit`, `offset`, `only_trusted`, `host_only` | Array of matching releases, each with `trust` (`"trusted"` or `"unknown"`), `npub`, `published_at`, `platforms[]` (the release's `platform` tags) and `compatible` (whether its os/arch fit this machine). With `include_untrusted` the trust list does not filter results. `only_trusted` keeps only publishers in the daemon's trust list (an empty list trusts no one); `host_only` keeps only compatible releases; `platform` keeps only releases that name it (case-insensitive; releases with no `platform` tags never match); `category` is case-insensitive. Filters apply before `sort`, `offset` and `limit`. |
 | `ListCategories` | the same filters as `Search` (`category`, `sort`, `limit` and `offset` are ignored) | Array of `{category, count}`, most populous first, over the same set a browse view draws from. When some packages list no category (and there is at least one real category), the last entry is `{category: "Uncategorised", count, uncategorised: true}`; list those with `Search` and `"uncategorised": true`. |
 | `CatalogueStatus` | `store` (optional) | Read-only, no network: `{present, created_at, age_seconds, stale, stale_after_seconds, releases}` (only `present`, `stale` and `stale_after_seconds` when there is no catalogue). `stale` is true once the catalogue is more than 6 hours old. |
 | `RefreshCatalogue` | `relay[]`, `pubkey`, `store` (all optional) | Downloads the catalogue from the relays, saves it and returns the new `CatalogueStatus`. Callers asking at the same moment share one download, and a catalogue fetched in the last 30 seconds is returned as it is. If the relays return no releases at all while a real catalogue exists, the old one is kept and the call fails with `relay_unreachable`, because unreachable relays look like an empty answer. Not gated by PolicyKit, like `Search` with `refresh`. |
-| `GetPackage` | `package`, `relay[]`, `requirement`, `os`, `arch`, `trusted_publisher[]`, `store`, `user`, `include_untrusted`, `live` | The same resolved-metadata object as `npack resolve`, plus `trust` and `npub`; `verification.publisher_trusted` reflects the trust list even when it is empty. Answered from the local catalogue and the artifact event cached by an earlier resolve, with no relay query, when both are present; otherwise (or with `live: true`) it asks the relays and caches what it finds. Locally answered `artifact_urls` hold only the artifact event's own URLs, so a caller that downloads should pass `live`. |
+| `GetPackage` | `package`, `relay[]`, `requirement`, `os`, `arch`, `trusted_publisher[]`, `store`, `user`, `include_untrusted`, `live`, `platform` | The same resolved-metadata object as `npack resolve`, plus `trust` and `npub`; `verification.publisher_trusted` reflects the trust list even when it is empty. Answered from the local catalogue and the artifact event cached by an earlier resolve, with no relay query, when both are present; otherwise (or with `live: true`) it asks the relays and caches what it finds. Locally answered `artifact_urls` hold only the artifact event's own URLs, so a caller that downloads should pass `live`. |
 | `ListInstalled` | `user`, `store` | Array of installed packages. |
-| `Install` | `package`, `requirement`, `relay[]`, `server[]`, `user`, `store`, `allow_capability[]`, `trust_once[]`, `install_values{}`, `async` | The installed package's record, or `{"transaction_id": N}` if `async` is true. `install_values` is a per-install object keyed by descriptor id. |
+| `Install` | `package`, `requirement`, `relay[]`, `server[]`, `user`, `store`, `allow_capability[]`, `trust_once[]`, `install_values{}`, `platform`, `async` | The installed package's record, or `{"transaction_id": N}` if `async` is true. `install_values` is a per-install object keyed by descriptor id. `platform` overrides `[install].platform` for this request. |
 | `InspectLocal` | `path`, `user`, `store` | Read-only preview of a local `.npk` file: `{name, version, publisher, npub, signed: false, sha256, size, file_name, compatible, dependencies, runtime_requires, post_install, required_capabilities, app, blocked_by}`. Per-user daemon only (the system daemon refuses with `unsupported_here`, since it would read arbitrary paths as root). A file without `.npack/manifest.json` gives `not_a_package`. |
 | `InstallLocal` | `path`, `allow_capability[]`, `user`, `store`, `async` | Installs a local `.npk` exactly as `npack install ./file.npk` does (manifest verified, dependencies must already be installed). A local file carries no publisher signature. Per-user daemon only. |
 | `Remove` | `package`, `user`, `store` | `{"removed": "<package>"}`. |
-| `Update` | `package` (omit for all), `relay[]`, `server[]`, `user`, `store`, `allow_capability[]`, `async` | Array of per-package update outcomes, or `{"transaction_id": N}` if `async` is true. |
-| `CheckUpdates` | `package` (omit for all), `relay[]`, `trusted_publisher[]`, `user`, `store` | Array of `{reference, current_version, available_version}`, plus `revoked` (the publisher's reason) when the installed release has been revoked. |
+| `Update` | `package` (omit for all), `relay[]`, `server[]`, `user`, `store`, `allow_capability[]`, `platform`, `async` | Array of per-package update outcomes, or `{"transaction_id": N}` if `async` is true. |
+| `CheckUpdates` | `package` (omit for all), `relay[]`, `trusted_publisher[]`, `user`, `store`, `platform` | Array of `{reference, current_version, available_version}`, plus `revoked` (the publisher's reason) when the installed release has been revoked. |
 | `GetTransaction` | `transaction_id` | `{"status": "running", "progress": {...}}`, `{"status": "succeeded", "result": ...}`, `{"status": "failed", "error": "..."}`, or `{"status": "cancelled"}`. |
 | `CancelTransaction` | `transaction_id` | `{"cancel_requested": true}`. |
 | `GetConfig` | none | `{first_run, config_path, relays[], blossom[], relays_defaulted, blossom_defaulted, trusted_publishers[{publisher, npub}]}`. `first_run` is true when no `config.toml` exists yet. |
@@ -1035,7 +1046,14 @@ publishers = ["npub1...", "npub1..."]
 
 [install]
 user = false
+# The platform this machine is. Releases that name another platform are
+# skipped during resolve/update; releases with no `platform` tags stay
+# eligible, so generic packages still install.
+# platform = "omamobile"
 ```
+
+`--platform` on `update`, `resolve` and `unpack` overrides `[install].platform`
+for one command.
 
 When `identity.pubkey` is configured, npack reads that user's NIP-65
 `kind:10002` relay list and adds read-capable relays. The identity is also
@@ -1406,7 +1424,7 @@ npack manifest <file.npk> --output <manifest.json>
 npack install <file.npk> [--user|--system|--store <path>]
 npack verify <file.npk-or-manifest.json>
 npack refresh [--relay <url>] [--pubkey <hex>] [--store <path>]
-npack search <query> [--refresh] [--no-cache] [--relay <url>] [--category <name> | --uncategorised] [--sort name|recent] [--limit <n>] [--store <path>]
+npack search <query> [--refresh] [--no-cache] [--relay <url>] [--category <name> | --uncategorised] [--platform <platform>] [--sort name|recent] [--limit <n>] [--store <path>]
 npack categories [--refresh] [--all-platforms] [--relay <url>] [--store <path>]
 npack info [<publisher>/]<name> [--trusted-publisher <hex>] [--store <path>]
 npack trust add <name@domain|npub|hex> [--yes] [--relay <url>]
@@ -1414,7 +1432,7 @@ npack trust remove <name@domain|npub|hex>
 npack trust list [--names] [--relay <url>]
 npack install <publisher>/<name> [options]
 npack install-ref <publisher>/<name> [options]  # compatibility alias
-npack resolve <publisher>/<name> --relay <url> [options]
+npack resolve <publisher>/<name> --relay <url> [--platform <platform>] [options]
 npack update <publisher>/<name> [options]
 npack list [--user|--system]
 npack verify-installed [--user|--system]
