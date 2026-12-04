@@ -74,8 +74,11 @@ service.
 
 ## Pulling from the ngit mirror
 
-`.github/workflows/ngit-pull.yml` runs hourly and on demand. It fetches the
-repository's GRASP-hosted copy at
+`.github/workflows/ngit-pull.yml` runs on every push to the default branch,
+hourly, and on demand. The push trigger means a push to GitHub checks ngit
+for unseen work right away, rather than waiting for the hourly schedule; the
+schedule still catches ngit-side commits that arrive with no corresponding
+GitHub push. It fetches the repository's GRASP-hosted copy at
 `https://relay.ngit.dev/npub1khf5amw8mrupe649a5mhkk3d2d8wjj06urz6kwawpftk4f68tjlstdmd3q/npack.git`
 and, if that has commits the default branch does not, merges them on the
 `ngit-pull` branch, opens a pull request and merges it with a merge commit.
@@ -94,6 +97,24 @@ bot's merge, the pull request stays open for a maintainer.
 The other direction stays deliberate, because publishing signed state needs a
 maintainer key: with a `nostr` remote in your checkout, `git push nostr master`
 sends your commits to ngit.
+
+### Checking GitHub before a push to nostr
+
+ngit has no server-side hook, so there's no way to run something the moment
+someone pushes to it the way `ngit-pull.yml`'s `push` trigger does for
+GitHub. The local equivalent is a git `pre-push` hook: enable it once per
+checkout with
+
+```bash
+git config core.hooksPath githooks
+```
+
+and `githooks/pre-push` then runs before any `git push nostr <branch>`,
+fetches `origin` and refuses the push if GitHub has commits that branch
+doesn't have yet (telling you the fetch-and-merge command to run first). It
+only touches pushes to the remote named `nostr`; every other push is
+unaffected. Skip it once, having already looked, with
+`NGIT_SKIP_FORGE_CHECK=1 git push nostr <branch>`.
 
 ## Pulling from GitHub, on the ngit side
 
