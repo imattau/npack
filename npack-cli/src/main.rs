@@ -5068,6 +5068,22 @@ struct ReleaseDetails {
     post_install: Vec<String>,
 }
 
+/// Capabilities implied by "action path" post-install entries. Shared by the
+/// catalogue update check and the live resolver so both offer the same
+/// approval before an update.
+fn post_install_capabilities<'a>(actions: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut capabilities: Vec<String> = actions
+        .filter_map(|action| match action.split_whitespace().next() {
+            Some("register-service") => Some("service-manager".to_string()),
+            Some("run-script") => Some("post-install-script".to_string()),
+            _ => None,
+        })
+        .collect();
+    capabilities.sort();
+    capabilities.dedup();
+    capabilities
+}
+
 /// Reads the facts a person should see before installing straight from the
 /// release event's tags (lenient: anything malformed is skipped).
 fn release_details(event: &Event) -> Option<ReleaseDetails> {
@@ -8408,6 +8424,10 @@ struct UpdateStatus {
     /// The publisher's stated download size of the available version.
     #[serde(skip_serializing_if = "Option::is_none")]
     download_size: Option<u64>,
+    /// Capabilities the available version's post-install actions need, so a
+    /// client can ask before an update instead of failing the install.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_capabilities: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -8520,6 +8540,13 @@ async fn check_updates_core(
                     .as_ref()
                     .and_then(|app| app.release_notes.clone()),
                 resolved.app.as_ref().and_then(|app| app.download_size),
+                resolved
+                    .details
+                    .as_ref()
+                    .map(|details| {
+                        post_install_capabilities(details.post_install.iter().map(String::as_str))
+                    })
+                    .unwrap_or_default(),
             )),
             Err(error)
                 if error.to_string()
@@ -8537,8 +8564,12 @@ async fn check_updates_core(
             current_version: package.version.clone(),
             available_version: available.as_ref().map(|(version, ..)| version.clone()),
             revoked: None,
-            release_notes: available.as_ref().and_then(|(_, notes, _)| notes.clone()),
-            download_size: available.as_ref().and_then(|(.., size)| *size),
+            release_notes: available.as_ref().and_then(|(_, notes, ..)| notes.clone()),
+            download_size: available.as_ref().and_then(|(.., size, _)| *size),
+            required_capabilities: available
+                .as_ref()
+                .map(|(.., capabilities)| capabilities.clone())
+                .unwrap_or_default(),
         });
     }
     // Best effort: failing to read revocations must not hide the update list.
@@ -8592,6 +8623,18 @@ fn catalogue_updates(
             let app = best
                 .as_ref()
                 .map(|(_, event)| app_metadata_from_event(event));
+            let required_capabilities = best
+                .as_ref()
+                .map(|(_, event)| {
+                    release_details(event)
+                        .map(|details| {
+                            post_install_capabilities(
+                                details.post_install.iter().map(String::as_str),
+                            )
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
             UpdateStatus {
                 reference: installed_package_reference(package),
                 current_version: package.version.clone(),
@@ -8599,6 +8642,7 @@ fn catalogue_updates(
                 revoked: None,
                 release_notes: app.as_ref().and_then(|app| app.release_notes.clone()),
                 download_size: app.as_ref().and_then(|app| app.download_size),
+                required_capabilities,
             }
         })
         .collect()
@@ -14928,6 +14972,20 @@ mod tests {
     }
 
     #[test]
+    fn post_install_capabilities_follow_the_actions() {
+        let capabilities = post_install_capabilities(
+            [
+                "run-script share/tool/post-install.sh",
+                "register-service lib/systemd/user/tool.service",
+                "create-directory var/cache",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(capabilities, ["post-install-script", "service-manager"]);
+        assert!(post_install_capabilities(["create-directory var/cache"].into_iter()).is_empty());
+    }
+
+    #[test]
     fn post_install_actions_are_scoped() -> Result<()> {
         let dir = tempdir()?;
         run_post_install(
@@ -16796,6 +16854,7 @@ mod tests {
             revoked: revoked.map(str::to_owned),
             release_notes: None,
             download_size: None,
+            required_capabilities: Vec::new(),
         }
     }
 
