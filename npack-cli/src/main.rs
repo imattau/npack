@@ -4370,6 +4370,9 @@ fn install_remote_package<'a, 'b>(
             manifest.name,
             manifest.version
         );
+        if manifest.name == "npack" {
+            eprintln!("Restart any running npack daemon or npack-gui to use the new version.");
+        }
         if let Some(control) = &state.control {
             control.set_progress("installed", Some(&install_key), None);
         }

@@ -15,6 +15,10 @@ const URL_LINE = /npack web store: (http:\/\/127\.0\.0\.1:\d+\/#token=[0-9a-f]+)
 
 let daemon = null
 let quitting = false
+let binaryWatch = null
+let daemonBinary = null
+let daemonBinaryStamp = null
+let updatePrompted = false
 
 /** Where to find the npack executable, most specific first. */
 function npackCandidates() {
@@ -41,6 +45,64 @@ function findNpack() {
   return 'npack' // fall back to PATH
 }
 
+/** A cheap identity for the installed binary; replacing it changes the stamp. */
+function binaryStamp(binary) {
+  try {
+    const info = fs.statSync(binary)
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The web store is served by the daemon that was spawned with this app. An
+ * npack update replaces the binary on disk but cannot replace that running
+ * process, so offer a restart once the install has had time to finish. Killing
+ * the daemon from inside its own post-install would abort the very install that
+ * updated npack; this prompt is the safe place to do it.
+ */
+function watchBinary() {
+  if (binaryWatch) clearInterval(binaryWatch)
+  binaryWatch = setInterval(() => {
+    if (quitting || updatePrompted) return
+    const binary = findNpack()
+    const stamp = binaryStamp(binary)
+    if (!stamp || stamp === daemonBinaryStamp) return
+    updatePrompted = true
+    const prompt = () => {
+      if (quitting) return
+      const options = {
+        type: 'info',
+        title: 'npack updated',
+        message: 'A newer npack is installed.',
+        detail: 'The running service is still the previous version. Restart the app to use the new one.',
+        buttons: ['Restart now', 'Later'],
+        defaultId: 0,
+        cancelId: 1,
+      }
+      const shown = mainWindow && !mainWindow.isDestroyed()
+        ? dialog.showMessageBox(mainWindow, options)
+        : dialog.showMessageBox(options)
+      shown.then(({ response }) => {
+        if (response === 0) {
+          app.relaunch()
+          app.quit()
+        } else {
+          // Acknowledge this replacement so "Later" does not nag every few
+          // seconds; a later update changes the stamp again.
+          daemonBinaryStamp = stamp
+          updatePrompted = false
+        }
+      })
+    }
+    // The install that replaced the binary may still be committing; give it
+    // time before putting a dialog over the app.
+    setTimeout(prompt, 8000)
+  }, 5000)
+  binaryWatch.unref?.()
+}
+
 /** Starts `npack daemon --web` on a free port and resolves with its launch URL. */
 function startDaemon() {
   return new Promise((resolve, reject) => {
@@ -48,6 +110,8 @@ function startDaemon() {
     // Its own socket, so it never fights a web-enabled npackd started elsewhere.
     const socket = path.join(runtime, `npackd-gui-${process.pid}.sock`)
     const binary = findNpack()
+    daemonBinary = binary
+    daemonBinaryStamp = binaryStamp(binary)
     let output = ''
     let settled = false
     const finish = (error, url) => {
@@ -191,7 +255,10 @@ if (!gotLock) {
       mainWindow.focus()
     }
   })
-  app.on('before-quit', stopDaemon)
+  app.on('before-quit', () => {
+    if (binaryWatch) clearInterval(binaryWatch)
+    stopDaemon()
+  })
   app.on('window-all-closed', () => app.quit())
   process.on('exit', stopDaemon)
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => app.quit())
@@ -202,6 +269,7 @@ if (!gotLock) {
     try {
       const url = await startDaemon()
       mainWindow = createWindow(url)
+      watchBinary()
     } catch (error) {
       dialog.showErrorBox('npack could not start', String(error.message || error))
       app.quit()
