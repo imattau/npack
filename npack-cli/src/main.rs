@@ -30,6 +30,10 @@ const RELEASE_KIND: u16 = 9900;
 const REVOCATION_KIND: u16 = 9901;
 const PROTOCOL_VERSION: &str = "1";
 const NETWORK_TIMEOUT_SECS: u64 = 15;
+/// A package post-install script that hangs must not wedge an install forever.
+const POST_INSTALL_SCRIPT_TIMEOUT_SECS: u64 = 300;
+/// Keep a manifest from multiplying arbitrary work at install time.
+const POST_INSTALL_SCRIPT_LIMIT: usize = 8;
 
 /// A file a post-install action may replace or create: the previous contents
 /// when it existed, or `None` when the action created it (so rollback removes
@@ -281,7 +285,7 @@ enum Command {
         system: bool,
         #[arg(
             long = "allow-capability",
-            help = "Runtime capability this install may grant (e.g. service-manager); repeatable"
+            help = "Runtime capability this install may grant (e.g. service-manager, post-install-script); repeatable"
         )]
         allowed_capabilities: Vec<String>,
         #[arg(long = "relay", help = "Relay URL to query; repeatable")]
@@ -737,7 +741,7 @@ enum Command {
         offline: bool,
         #[arg(
             long = "allow-capability",
-            help = "Runtime capability this install may grant (e.g. service-manager); repeatable"
+            help = "Runtime capability this install may grant (e.g. service-manager, post-install-script); repeatable"
         )]
         allowed_capabilities: Vec<String>,
         #[arg(
@@ -855,7 +859,7 @@ enum Command {
         package: String,
         #[arg(
             long = "allow-capability",
-            help = "Runtime capability this install may grant (e.g. service-manager); repeatable"
+            help = "Runtime capability this install may grant (e.g. service-manager, post-install-script); repeatable"
         )]
         allowed_capabilities: Vec<String>,
         #[arg(
@@ -8043,6 +8047,17 @@ fn local_preview(
         .post_install
         .iter()
         .any(|action| action.action == "register-service");
+    let needs_script = manifest
+        .post_install
+        .iter()
+        .any(|action| action.action == "run-script");
+    let mut required_capabilities = Vec::new();
+    if needs_service {
+        required_capabilities.push("service-manager");
+    }
+    if needs_script {
+        required_capabilities.push("post-install-script");
+    }
     Ok(serde_json::json!({
         "path": path,
         "file_name": path.file_name().map(|name| name.to_string_lossy().into_owned()),
@@ -8061,11 +8076,7 @@ fn local_preview(
         "dependencies": manifest.dependencies,
         "runtime_requires": manifest.runtime_requires,
         "post_install": post_install,
-        "required_capabilities": if needs_service {
-            vec!["service-manager"]
-        } else {
-            Vec::new()
-        },
+        "required_capabilities": required_capabilities,
         "app": Some(AppListing::from_app(&manifest.app)).filter(|listing| !listing.is_empty()),
         "blocked_by": blocked_by,
     }))
@@ -10492,7 +10503,7 @@ fn install_locked(
             &manifest.version,
         )?;
     }
-    validate_post_install_actions(&manifest.post_install, allowed_capabilities)?;
+    validate_post_install_actions(&manifest.post_install, allowed_capabilities, user)?;
     let files = if manifest.format == "npk" {
         let staging = package_dir.join("payload");
         if staging.exists() {
@@ -10512,6 +10523,9 @@ fn install_locked(
         prefix,
         user,
         allowed_capabilities,
+        &manifest.publisher,
+        &manifest.name,
+        &manifest.version,
     )?);
     let installed = InstalledPackage {
         publisher: manifest.publisher.clone(),
@@ -10578,8 +10592,11 @@ fn run_post_install(
     prefix: &Path,
     user: bool,
     allowed_capabilities: &[String],
+    publisher: &str,
+    name: &str,
+    version: &str,
 ) -> Result<Vec<PathBuf>> {
-    validate_post_install_actions(actions, allowed_capabilities)?;
+    validate_post_install_actions(actions, allowed_capabilities, user)?;
     let mut created = Vec::new();
     let mut created_directories = Vec::new();
     let mut file_backups: Vec<FileBackup> = Vec::new();
@@ -10609,6 +10626,9 @@ fn run_post_install(
                     let backup = backup_post_install_file(&cache)?;
                     file_backups.push((cache, backup));
                     run_post_install_tool(program, &directory)?;
+                }
+                "run-script" => {
+                    run_post_install_script(&action.path, prefix, publisher, name, version)?;
                 }
                 "register-service" => {
                     let source = prefix.join(&action.path);
@@ -10676,6 +10696,89 @@ fn run_post_install_tool(program: &str, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs a signed package's `run-script` action. The script is looked up inside
+/// the install prefix, must be a regular executable file, and runs as the
+/// invoking user (run-script is refused for system installs). It is intentionally
+/// not sandboxed: the explicit `post-install-script` capability is the consent,
+/// and side effects outside the install prefix are not rolled back if it fails.
+fn run_post_install_script(
+    relative: &Path,
+    prefix: &Path,
+    publisher: &str,
+    name: &str,
+    version: &str,
+) -> Result<()> {
+    let prefix = prefix
+        .canonicalize()
+        .with_context(|| format!("resolving install prefix {}", prefix.display()))?;
+    let script = prefix
+        .join(relative)
+        .canonicalize()
+        .with_context(|| format!("resolving post-install script {}", relative.display()))?;
+    if !script.starts_with(&prefix) {
+        bail!(
+            "post-install script escapes the install prefix: {}",
+            relative.display()
+        );
+    }
+    let metadata = fs::metadata(&script)
+        .with_context(|| format!("reading post-install script {}", script.display()))?;
+    if !metadata.is_file() {
+        bail!(
+            "post-install script is not a regular file: {}",
+            relative.display()
+        );
+    }
+    if metadata.permissions().mode() & 0o111 == 0 {
+        bail!(
+            "post-install script is not executable: {}",
+            relative.display()
+        );
+    }
+
+    let mut command = std::process::Command::new(&script);
+    command.current_dir(&prefix);
+    command.env("NPACK_PREFIX", &prefix);
+    command.env("NPACK_PUBLISHER", publisher);
+    command.env("NPACK_PACKAGE_NAME", name);
+    command.env("NPACK_VERSION", version);
+    command.env("NPACK_USER_INSTALL", "1");
+    if let Some(directory) = script.parent() {
+        command.env("NPACK_SCRIPT_DIR", directory);
+    }
+    command.stdin(std::process::Stdio::null());
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running post-install script {}", relative.display()))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    bail!(
+                        "post-install script {} failed: {status}",
+                        relative.display()
+                    );
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if started.elapsed() > Duration::from_secs(POST_INSTALL_SCRIPT_TIMEOUT_SECS) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "post-install script {} timed out after {}s",
+                relative.display(),
+                POST_INSTALL_SCRIPT_TIMEOUT_SECS
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn atomic_copy_service(source: &Path, destination: &Path) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -10731,14 +10834,23 @@ fn rollback_post_install(
 fn validate_post_install_actions(
     actions: &[PostInstallAction],
     allowed_capabilities: &[String],
+    user: bool,
 ) -> Result<()> {
+    let mut script_actions = 0;
     for action in actions {
         let capability = match action.action.as_str() {
             // Package-local actions write only under the install prefix.
             "create-directory" | "compile-schemas" | "update-mime-database" => None,
             "register-service" => Some("service-manager"),
+            "run-script" => {
+                script_actions += 1;
+                Some("post-install-script")
+            }
             other => bail!("unsupported post-install action: {other}"),
         };
+        if action.action == "run-script" && !user {
+            bail!("post-install scripts require a user install (--user)");
+        }
         if let Some(capability) = capability
             && !allowed_capabilities
                 .iter()
@@ -10764,6 +10876,9 @@ fn validate_post_install_actions(
         {
             bail!("register-service requires a .service file");
         }
+    }
+    if script_actions > POST_INSTALL_SCRIPT_LIMIT {
+        bail!("at most {POST_INSTALL_SCRIPT_LIMIT} run-script actions are allowed per package");
     }
     Ok(())
 }
@@ -14820,6 +14935,9 @@ mod tests {
             dir.path(),
             true,
             &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
         )?;
         assert!(dir.path().join("var/cache").is_dir());
         let error = run_post_install(
@@ -14830,6 +14948,9 @@ mod tests {
             dir.path(),
             true,
             &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
         )
         .unwrap_err();
         assert!(error.to_string().contains("unsafe post-install path"));
@@ -14841,6 +14962,9 @@ mod tests {
             dir.path(),
             true,
             &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
         )
         .unwrap_err();
         assert!(error.to_string().contains("service-manager"));
@@ -14889,6 +15013,9 @@ mod tests {
                 dir.path(),
                 true,
                 &[],
+                "test/publisher",
+                "test",
+                "1.0.0",
             )
             .unwrap_err();
             assert!(error.to_string().contains("unsafe post-install path"));
@@ -14901,6 +15028,9 @@ mod tests {
             dir.path(),
             true,
             &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
         )
         .unwrap_err();
         assert!(
@@ -14908,6 +15038,123 @@ mod tests {
                 .to_string()
                 .contains("unsupported post-install action")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn post_install_scripts_require_capability_and_user_scope() -> Result<()> {
+        let dir = tempdir()?;
+        let prefix = dir.path().join("prefix");
+        let script = prefix.join("share/npack-test/hello.sh");
+        fs::create_dir_all(script.parent().unwrap())?;
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s:%s' \"$NPACK_PACKAGE_NAME\" \"$NPACK_VERSION\" > \"$NPACK_PREFIX/ran\"\n",
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let action = PostInstallAction {
+            action: "run-script".into(),
+            path: "share/npack-test/hello.sh".into(),
+        };
+        let canonical_prefix = prefix.canonicalize()?;
+
+        let error = run_post_install(
+            std::slice::from_ref(&action),
+            &prefix,
+            true,
+            &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("post-install-script"));
+
+        let error = run_post_install(
+            std::slice::from_ref(&action),
+            &prefix,
+            false,
+            &["post-install-script".into()],
+            "test/publisher",
+            "test",
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("user install"));
+
+        run_post_install(
+            std::slice::from_ref(&action),
+            &prefix,
+            true,
+            &["post-install-script".into()],
+            "test/publisher",
+            "test",
+            "1.0.0",
+        )?;
+        assert_eq!(fs::read(canonical_prefix.join("ran"))?, b"test:1.0.0");
+        Ok(())
+    }
+
+    #[test]
+    fn post_install_script_paths_and_modes_are_checked() -> Result<()> {
+        let dir = tempdir()?;
+        let prefix = dir.path().join("prefix");
+        let script = prefix.join("share/npack-test/hello.sh");
+        fs::create_dir_all(script.parent().unwrap())?;
+        fs::write(&script, "#!/bin/sh\nexit 0\n")?;
+        let capabilities = ["post-install-script".to_string()];
+
+        let error = run_post_install(
+            &[PostInstallAction {
+                action: "run-script".into(),
+                path: "../hello.sh".into(),
+            }],
+            &prefix,
+            true,
+            &capabilities,
+            "test/publisher",
+            "test",
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unsafe post-install path"));
+
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644))?;
+        let error = run_post_install(
+            &[PostInstallAction {
+                action: "run-script".into(),
+                path: "share/npack-test/hello.sh".into(),
+            }],
+            &prefix,
+            true,
+            &capabilities,
+            "test/publisher",
+            "test",
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not executable"));
+
+        // A symlink inside the prefix must not let the script escape it.
+        let outside = dir.path().join("outside.sh");
+        fs::write(&outside, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))?;
+        fs::remove_file(&script)?;
+        std::os::unix::fs::symlink(&outside, &script)?;
+        let error = run_post_install(
+            &[PostInstallAction {
+                action: "run-script".into(),
+                path: "share/npack-test/hello.sh".into(),
+            }],
+            &prefix,
+            true,
+            &capabilities,
+            "test/publisher",
+            "test",
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("escapes the install prefix"));
         Ok(())
     }
 
@@ -14939,6 +15186,9 @@ mod tests {
             dir.path(),
             true,
             &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
         )?;
         // The compiled cache is shared, so it is not a package-owned file.
         assert!(files.is_empty());
@@ -14965,6 +15215,9 @@ mod tests {
             dir.path(),
             true,
             &[],
+            "test/publisher",
+            "test",
+            "1.0.0",
         )?;
         assert!(files.is_empty());
         assert!(mime.join("mime.cache").is_file());
@@ -17261,6 +17514,30 @@ mod tests {
         assert_eq!(preview["sha256"], hash_file(&npk)?);
         assert!(preview["blocked_by"].is_null());
         // Inspecting installs nothing.
+        assert!(installed_packages(Some(&store))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_script_action_is_previewed_with_its_capability() -> Result<()> {
+        let dir = tempdir()?;
+        let state = user_state();
+        let store = dir.path().join("store");
+        let npk = local_npk(
+            dir.path(),
+            "scripted",
+            vec![PostInstallAction {
+                action: "run-script".into(),
+                path: "bin/scripted".into(),
+            }],
+        )?;
+        let preview = call_daemon(
+            &state,
+            "InspectLocal",
+            serde_json::json!({"path": npk, "store": store}),
+        )?;
+        assert_eq!(preview["post_install"][0], "run-script bin/scripted");
+        assert_eq!(preview["required_capabilities"][0], "post-install-script");
         assert!(installed_packages(Some(&store))?.is_empty());
         Ok(())
     }

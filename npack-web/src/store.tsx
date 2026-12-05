@@ -72,7 +72,16 @@ function displayName(row: PackageRow): string { return str((row.app as Json | un
 function summary(row: PackageRow): string { return str((row.app as Json | undefined)?.summary, 'A Nostr-published package for your Linux system.'); }
 function packageCapabilities(row: PackageRow): string[] {
   const details = row.details as Json | undefined;
-  return asList<string>(details?.post_install).some((effect) => effect.startsWith('register-service')) ? ['service-manager'] : [];
+  const effects = asList<string>(details?.post_install);
+  const capabilities: string[] = [];
+  if (effects.some((effect) => effect.startsWith('register-service'))) capabilities.push('service-manager');
+  if (effects.some((effect) => effect.startsWith('run-script'))) capabilities.push('post-install-script');
+  return capabilities;
+}
+function capabilityExplanation(capability: string): string {
+  if (capability === 'service-manager') return 'Install a systemd unit for this package. npack will not enable or start it.';
+  if (capability === 'post-install-script') return 'Run the package’s post-install script as you. It can create or change files in your home, and its changes are not rolled back.';
+  return 'Allow this capability for this install.';
 }
 function publisherShort(value: string): string { return value.startsWith('npub1') ? `${value.slice(0, 12)}…${value.slice(-6)}` : `${value.slice(0, 10)}…`; }
 function size(value: unknown): string {
@@ -101,7 +110,7 @@ export default function Store() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [trustConfirm, setTrustConfirm] = useState(false);
-  const [serviceAllowed, setServiceAllowed] = useState(false);
+  const [allowedCapabilities, setAllowedCapabilities] = useState<string[]>([]);
   const [removeConfirm, setRemoveConfirm] = useState<PackageRow | null>(null);
   const [upload, setUpload] = useState<{ id: string; preview: Json } | null>(null);
   const [localAllowed, setLocalAllowed] = useState<string[]>([]);
@@ -228,7 +237,8 @@ export default function Store() {
   async function install(row: PackageRow, trustOnce: boolean) {
     setBusy(true); setError(''); setNotice(''); setOperation({ label: `Installing ${row.name}`, stage: 'starting' }); setTrustConfirm(false);
     try {
-      const value = await rpc<Json>('Install', { package: `${row.publisher}/${row.name}`, relay: relays, trust_once: trustOnce && row.trust !== 'trusted' ? [row.publisher] : [], allow_capability: serviceAllowed ? ['service-manager'] : [], async: true });
+      const allow = packageCapabilities(row).filter((capability) => allowedCapabilities.includes(capability));
+      const value = await rpc<Json>('Install', { package: `${row.publisher}/${row.name}`, relay: relays, trust_once: trustOnce && row.trust !== 'trusted' ? [row.publisher] : [], allow_capability: allow, async: true });
       await pollTransaction(value, `Installing ${row.name}`); await refreshAfterMutation(); setNotice(`${row.name} is installed.`);
       setSelected(null);
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Install failed.'); }
@@ -348,7 +358,7 @@ export default function Store() {
     });
   }
 
-  function select(row: PackageRow) { setSelected(row); setServiceAllowed(false); setTrustConfirm(false); }
+  function select(row: PackageRow) { setSelected(row); setAllowedCapabilities([]); setTrustConfirm(false); }
 
   return <div className={`shell ${dropActive ? 'drop-active' : ''} ${railCollapsed ? 'rail-collapsed' : ''}`}
     onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
@@ -383,7 +393,7 @@ export default function Store() {
         {error && <div className="banner error-banner"><AlertTriangle size={17} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
         {notice && <div className="banner success-banner"><Check size={17} /><span>{notice}</span><button onClick={() => setNotice('')}><X size={16} /></button></div>}
         {operation && <div className="operation-panel" role="status" aria-live="polite"><LoaderCircle className="spin" size={18} /><div className="operation-copy"><b>{operation.label}</b><span>{progressText(operation)}</span>{operation.package && <small>{operation.package}</small>}</div><div className="operation-track"><span /></div></div>}
-        {selected ? <PackageDetails row={selected} icon={icons[str(selected.release_event_id)]} onBack={() => setSelected(null)} onInstall={() => selected.trust === 'trusted' && packageCapabilities(selected).length === 0 ? void install(selected, false) : setTrustConfirm(true)} onTrust={() => void trustPublisher(selected)} busy={busy} installed={installed.some((item) => item.name === selected.name && item.publisher === selected.publisher)} />
+        {selected ? <PackageDetails row={selected} icon={icons[str(selected.release_event_id)]} onBack={() => setSelected(null)} onInstall={() => { if (selected.trust === 'trusted' && packageCapabilities(selected).length === 0) { void install(selected, false); } else { setAllowedCapabilities([]); setTrustConfirm(true); } }} onTrust={() => void trustPublisher(selected)} busy={busy} installed={installed.some((item) => item.name === selected.name && item.publisher === selected.publisher)} />
           : page === 'browse' ? <section>
             <div className="eyebrow">THE NPACK CATALOGUE</div><div className="hero-row"><div><h1>Find your next <br /><em>favourite tool.</em></h1><p>Software published on Nostr, checked before it reaches your system.</p></div><button className="file-button" onClick={() => document.getElementById('npk-file')?.click()}><Upload size={17} /> Install a .npk file</button><input id="npk-file" hidden type="file" accept=".npk" onChange={(event) => { const file = event.target.files?.[0]; if (file) void inspectFile(file); event.currentTarget.value = ''; }} /></div>
             <label className="searchbox"><Search size={19} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void browse(); }} placeholder="Search apps, tools and utilities" /><kbd>Enter</kbd></label>
@@ -402,7 +412,7 @@ export default function Store() {
               }} />}
       </div>
     </main>
-    {trustConfirm && selected && <Modal title="Review before installing" close={() => setTrustConfirm(false)}>{selected.trust !== 'trusted' && <div className="trust-note"><ShieldCheck size={20} /><div><b>This publisher isn’t in your trusted list.</b><p>npack verifies the publisher’s signed release and checks the downloaded file’s SHA-256. Trust confirms who published it; it does not guarantee that the software is safe.</p></div></div>}<div className="publisher-card"><span className="publisher-avatar">{displayName(selected).slice(0, 1).toUpperCase()}</span><div><b>{displayName(selected)}</b><small>{selected.npub ?? publisherShort(selected.publisher)}</small></div><span className={`badge ${selected.trust === 'trusted' ? 'trusted' : 'unknown'}`}>{selected.trust === 'trusted' ? 'TRUSTED' : 'UNTRUSTED'}</span></div>{packageCapabilities(selected).map((capability) => <label className="capability-choice" key={capability}><input type="checkbox" checked={serviceAllowed} onChange={(event) => setServiceAllowed(event.target.checked)} /><span>Allow <b>{capability}</b> to register a service for this install. npack will install the service file but won’t enable or start it.</span></label>)}<div className="modal-actions"><button className="quiet-button" onClick={() => setTrustConfirm(false)}>Cancel</button><button className="primary-button" onClick={() => void install(selected, selected.trust !== 'trusted')} disabled={busy || (packageCapabilities(selected).length > 0 && !serviceAllowed)}>{busy ? 'Installing…' : selected.trust === 'trusted' ? 'Install with approval' : 'Trust once and install'}</button></div></Modal>}
+    {trustConfirm && selected && <Modal title="Review before installing" close={() => setTrustConfirm(false)}>{selected.trust !== 'trusted' && <div className="trust-note"><ShieldCheck size={20} /><div><b>This publisher isn’t in your trusted list.</b><p>npack verifies the publisher’s signed release and checks the downloaded file’s SHA-256. Trust confirms who published it; it does not guarantee that the software is safe.</p></div></div>}<div className="publisher-card"><span className="publisher-avatar">{displayName(selected).slice(0, 1).toUpperCase()}</span><div><b>{displayName(selected)}</b><small>{selected.npub ?? publisherShort(selected.publisher)}</small></div><span className={`badge ${selected.trust === 'trusted' ? 'trusted' : 'unknown'}`}>{selected.trust === 'trusted' ? 'TRUSTED' : 'UNTRUSTED'}</span></div>{packageCapabilities(selected).map((capability) => <label className="capability-choice" key={capability}><input type="checkbox" checked={allowedCapabilities.includes(capability)} onChange={(event) => setAllowedCapabilities(event.target.checked ? [...allowedCapabilities, capability] : allowedCapabilities.filter((item) => item !== capability))} /><span>Allow <b>{capability}</b>. {capabilityExplanation(capability)}</span></label>)}<div className="modal-actions"><button className="quiet-button" onClick={() => { setTrustConfirm(false); setAllowedCapabilities([]); }}>Cancel</button><button className="primary-button" onClick={() => void install(selected, selected.trust !== 'trusted')} disabled={busy || packageCapabilities(selected).some((capability) => !allowedCapabilities.includes(capability))}>{busy ? 'Installing…' : selected.trust === 'trusted' ? 'Install with approval' : 'Trust once and install'}</button></div></Modal>}
     {removeConfirm && <Modal title={`Remove ${displayName(removeConfirm)}?`} close={() => setRemoveConfirm(null)}><p className="modal-copy">This removes version {removeConfirm.version} and its installed files. Other packages that depend on it may stop working.</p><div className="publisher-card"><span className="app-glyph"><Package /></span><div><b>{displayName(removeConfirm)}</b><small>Version {removeConfirm.version}</small></div></div><div className="modal-actions"><button className="quiet-button" onClick={() => setRemoveConfirm(null)}>Keep package</button><button className="danger-button" onClick={() => void remove(removeConfirm)} disabled={busy}><Trash2 size={15} /> Remove package</button></div></Modal>}
     {upload && <Modal title="Unsigned package" close={discardUpload}><div className="trust-note warning-note"><AlertTriangle size={20} /><div><b>This file has no publisher signature.</b><p>The package archive hash and manifest were checked. Its claimed publisher cannot be verified.</p></div></div><div className="publisher-card"><span className="app-glyph"><FileUp /></span><div><b>{str(upload.preview.name)}</b><small>Version {str(upload.preview.version)} · {size(upload.preview.size)}</small></div></div>{typeof upload.preview.blocked_by === 'string' ? <p className="blocked-note">{upload.preview.blocked_by}</p> : null}{asList<string>(upload.preview.required_capabilities).map((capability) => <label className="capability-choice" key={capability}><input type="checkbox" checked={localAllowed.includes(capability)} onChange={(event) => setLocalAllowed(event.target.checked ? [...localAllowed, capability] : localAllowed.filter((item) => item !== capability))} /><span>Allow <b>{capability}</b> for this install</span></label>)}<div className="modal-actions"><button className="quiet-button" onClick={discardUpload} disabled={busy}>Cancel</button><button className="primary-button" onClick={() => void installUpload()} disabled={busy || Boolean(upload.preview.blocked_by) || asList<string>(upload.preview.required_capabilities).some((item) => !localAllowed.includes(item))}>{busy ? 'Installing…' : 'Install unsigned file'}</button></div></Modal>}
     {dropActive && <div className="drop-overlay"><div><Upload size={30} /><b>Drop an .npk file to inspect it</b><span>It won’t install until you review and confirm.</span></div></div>}

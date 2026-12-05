@@ -118,8 +118,10 @@ must not be duplicated. Malformed dependency or post-install tags invalidate
 the release.
 
 Known post-install actions are `create-directory`, `compile-schemas`,
-`update-mime-database` and `register-service`. The first three are
-package-local; `register-service` is capability-gated. A client refuses an
+`update-mime-database`, `register-service` and `run-script`. The first three
+are package-local; `register-service` is gated by the `service-manager`
+capability; `run-script` is gated by `post-install-script` and is only
+permitted for user installs, where it runs as that user. A client refuses an
 action it does not implement rather than silently skipping it.
 
 Install-input descriptors are signed release metadata. Each descriptor has

@@ -287,11 +287,28 @@ The important fields are:
 `post_install` actions are `create-directory`, `compile-schemas` (runs
 `glib-compile-schemas` on a prefix-relative schema directory),
 `update-mime-database` (runs `update-mime-database` on a prefix-relative MIME
-directory) and `register-service`. The first three only write under the
-install prefix; `register-service` additionally needs the `service-manager`
-capability. A failing tool fails the install and rolls back. The compiled
-schema and MIME caches are shared, so they are not recorded as package-owned
-files and are left in place when the package is removed.
+directory), `register-service` and `run-script`. The first three only write
+under the install prefix; `register-service` additionally needs the
+`service-manager` capability. A failing tool fails the install and rolls back
+the package's files. The compiled schema and MIME caches are shared, so they
+are not recorded as package-owned files and are left in place when the package
+is removed.
+
+`run-script` runs an executable, package-relative script that is already
+installed under the prefix. It needs the `post-install-script` capability and
+is refused for system installs: scripts run only for `--user` installs, as the
+invoking user. The script inherits the user's environment and receives
+`NPACK_PREFIX`, `NPACK_PUBLISHER`, `NPACK_PACKAGE_NAME`, `NPACK_VERSION`,
+`NPACK_SCRIPT_DIR` and `NPACK_USER_INSTALL=1`; its working directory is the
+install prefix. It must resolve inside the prefix, be a regular executable
+file, and finishes within 300 seconds or the install fails. It is not
+sandboxed, so it can change anything the user can; side effects outside the
+package's files are not rolled back. Grant the capability explicitly:
+
+```bash
+npack install --user ./myapp.npk \
+  --allow-capability post-install-script
+```
 
 Packages may also set `app.install_inputs` to an array of install-time input
 descriptors. Each has an identifier, a namespaced `value_type`, `required`,
@@ -1117,11 +1134,16 @@ keys are not part of protocol v1.
 
 Post-install actions are deliberately limited and capability-gated. A
 service file may be installed, but services are not automatically enabled or
-started. Grant capabilities explicitly with:
+started. A post-install script runs only in a user install and only when the
+`post-install-script` capability is granted. Grant capabilities explicitly
+with:
 
 ```bash
 npack install ./myapp.npk \
   --allow-capability service-manager
+
+npack install --user ./myapp.npk \
+  --allow-capability post-install-script
 ```
 
 Review package metadata and publisher identity before granting capabilities.
