@@ -1067,6 +1067,10 @@ user = false
 # skipped during resolve/update; releases with no `platform` tags stay
 # eligible, so generic packages still install.
 # platform = "omamobile"
+# Opt in to running `run-script` post-install actions without a per-install
+# prompt, but only for publishers listed in [trust].publishers. Service
+# registration still asks every time.
+# allow_post_install_from_trusted = false
 ```
 
 `--platform` on `update`, `resolve` and `unpack` overrides `[install].platform`
@@ -1147,6 +1151,17 @@ npack install --user ./myapp.npk \
 ```
 
 Review package metadata and publisher identity before granting capabilities.
+
+If you would rather not approve the `post-install-script` checkbox on every
+update, set this in `config.toml` (the GUI exposes it under Preferences):
+
+```toml
+[install]
+allow_post_install_from_trusted = true
+```
+
+That applies only to publishers in `[trust].publishers`; `service-manager`
+still asks every time.
 
 ## Publishing a release
 

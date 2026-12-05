@@ -221,6 +221,11 @@ struct InstallConfig {
     /// with no `platform` tags stay eligible.
     #[serde(default)]
     platform: Option<String>,
+    /// Opt-in: let packages from publishers in `[trust].publishers` run their
+    /// `run-script` post-install action without asking for the
+    /// `post-install-script` capability on every install/update.
+    #[serde(default)]
+    allow_post_install_from_trusted: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1799,6 +1804,7 @@ async fn install_remote_command(
             locked_packages: locked_packages.as_ref(),
             blossom_servers: &servers,
             allowed_capabilities: &allowed_capabilities,
+            allow_post_install_from_trusted: config.install.allow_post_install_from_trusted,
             platform: platform.as_deref(),
             offline,
             control,
@@ -3105,6 +3111,8 @@ struct InstallRefOptions<'a> {
     locked_packages: Option<&'a Lockfile>,
     blossom_servers: &'a [String],
     allowed_capabilities: &'a [String],
+    /// Auto-grant post-install-script to trusted publishers.
+    allow_post_install_from_trusted: bool,
     /// The platform this machine is; releases naming another are skipped.
     platform: Option<&'a str>,
     offline: bool,
@@ -3131,6 +3139,7 @@ async fn install_ref(
         locked_packages,
         blossom_servers,
         allowed_capabilities,
+        allow_post_install_from_trusted,
         platform,
         offline,
         control,
@@ -3153,6 +3162,7 @@ async fn install_ref(
     let mut state = ResolverState {
         client: &client,
         allowed_capabilities,
+        allow_post_install_from_trusted,
         user,
         trusted_publishers,
         blossom_servers,
@@ -3396,6 +3406,7 @@ use std::pin::Pin;
 struct ResolverState<'a> {
     client: &'a Client,
     allowed_capabilities: &'a [String],
+    allow_post_install_from_trusted: bool,
     user: bool,
     trusted_publishers: &'a [String],
     blossom_servers: &'a [String],
@@ -4355,13 +4366,22 @@ fn install_remote_package<'a, 'b>(
             )
             .await?;
         }
+        let mut capabilities = state.allowed_capabilities.to_vec();
+        if auto_grants_post_install_script(
+            state.allow_post_install_from_trusted,
+            state.trusted_publishers,
+            &manifest.publisher,
+            &manifest.post_install,
+        ) {
+            capabilities.push("post-install-script".into());
+        }
         install_with_capabilities_at(
             &manifest,
             &staging.join("manifest.json"),
             Some(state.root),
             Some(state.prefix),
             state.user,
-            state.allowed_capabilities,
+            &capabilities,
         )?;
         println!(
             "{} {}/{} {}",
@@ -5082,6 +5102,22 @@ fn post_install_capabilities<'a>(actions: impl Iterator<Item = &'a str>) -> Vec<
     capabilities.sort();
     capabilities.dedup();
     capabilities
+}
+
+/// Whether the user's opt-in policy lets this publisher run a post-install
+/// script without asking for the capability again. Requires an explicit
+/// trusted-publisher entry; an empty trust list trusts nobody.
+fn auto_grants_post_install_script(
+    allow: bool,
+    trusted_publishers: &[String],
+    publisher: &str,
+    actions: &[PostInstallAction],
+) -> bool {
+    allow
+        && actions.iter().any(|action| action.action == "run-script")
+        && trusted_publishers.iter().any(|trusted| {
+            normalize_publisher_reference(trusted) == normalize_publisher_reference(publisher)
+        })
 }
 
 /// Reads the facts a person should see before installing straight from the
@@ -6454,6 +6490,7 @@ fn daemon_get_config(state: &Arc<DaemonState>) -> Result<serde_json::Value> {
         "blossom": config.storage.blossom,
         "relays_defaulted": config.relays_defaulted,
         "blossom_defaulted": config.blossom_defaulted,
+        "allow_post_install_from_trusted": config.install.allow_post_install_from_trusted,
         "trusted_publishers": config.trust.publishers.iter().map(|p| publisher_json(p)).collect::<Vec<_>>(),
     }))
 }
@@ -6541,6 +6578,8 @@ struct SaveConfigParams {
     relays: Option<Vec<String>>,
     #[serde(default)]
     blossom: Option<Vec<String>>,
+    #[serde(default)]
+    allow_post_install_from_trusted: Option<bool>,
 }
 
 fn clean_endpoints(values: Vec<String>, schemes: &[&str], what: &str) -> Result<Vec<String>> {
@@ -6589,10 +6628,14 @@ fn daemon_save_config(
             clean_endpoints(blossom, &["http://", "https://"], "Blossom server")?;
         updated.blossom_defaulted = false;
     }
+    if let Some(allow) = params.allow_post_install_from_trusted {
+        updated.install.allow_post_install_from_trusted = allow;
+    }
     let (relays, blossom) = (
         updated.network.relays.clone(),
         updated.storage.blossom.clone(),
     );
+    let allow_post_install_from_trusted = updated.install.allow_post_install_from_trusted;
     update_config_file(path, |table| {
         // Only persist non-empty lists; an empty list means "use defaults".
         if !relays.is_empty() {
@@ -6604,6 +6647,15 @@ fn daemon_save_config(
             config_section(table, "storage").insert("blossom".into(), string_array(&blossom));
         } else {
             config_section(table, "storage").remove("blossom");
+        }
+        let install = config_section(table, "install");
+        if allow_post_install_from_trusted {
+            install.insert(
+                "allow_post_install_from_trusted".into(),
+                toml::Value::Boolean(true),
+            );
+        } else {
+            install.remove("allow_post_install_from_trusted");
         }
     })?;
     updated.first_run = false;
@@ -15624,6 +15676,7 @@ mod tests {
         let mut state = ResolverState {
             client: &client,
             allowed_capabilities: &[],
+            allow_post_install_from_trusted: false,
             user: false,
             trusted_publishers: &[],
             blossom_servers: &[],
@@ -15909,6 +15962,28 @@ mod tests {
         )?;
         assert_eq!(saved["relays"], serde_json::json!(["wss://relay.example"]));
 
+        let saved = call_daemon(
+            &state,
+            "SaveConfig",
+            serde_json::json!({ "allow_post_install_from_trusted": true }),
+        )?;
+        assert_eq!(saved["allow_post_install_from_trusted"], true);
+        let reloaded = load_config_from(Some(&path))?;
+        assert!(reloaded.install.allow_post_install_from_trusted);
+        assert!(fs::read_to_string(&path)?.contains("allow_post_install_from_trusted"));
+
+        let saved = call_daemon(
+            &state,
+            "SaveConfig",
+            serde_json::json!({ "allow_post_install_from_trusted": false }),
+        )?;
+        assert_eq!(saved["allow_post_install_from_trusted"], false);
+        assert!(
+            !load_config_from(Some(&path))?
+                .install
+                .allow_post_install_from_trusted
+        );
+
         let error = call_daemon(
             &state,
             "SaveConfig",
@@ -15917,6 +15992,48 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("invalid relay"));
         Ok(())
+    }
+
+    #[test]
+    fn post_install_auto_grant_needs_the_preference_trust_and_a_script() {
+        let publisher = "11".repeat(32);
+        let actions = |name: &str| {
+            vec![PostInstallAction {
+                action: name.into(),
+                path: PathBuf::from("share/tool/post-install.sh"),
+            }]
+        };
+        let trusted = std::slice::from_ref(&publisher);
+        assert!(auto_grants_post_install_script(
+            true,
+            trusted,
+            &publisher,
+            &actions("run-script")
+        ));
+        assert!(!auto_grants_post_install_script(
+            false,
+            trusted,
+            &publisher,
+            &actions("run-script")
+        ));
+        assert!(!auto_grants_post_install_script(
+            true,
+            &[],
+            &publisher,
+            &actions("run-script")
+        ));
+        assert!(!auto_grants_post_install_script(
+            true,
+            std::slice::from_ref(&publisher),
+            &publisher,
+            &actions("register-service")
+        ));
+        assert!(!auto_grants_post_install_script(
+            true,
+            std::slice::from_ref(&publisher),
+            &"22".repeat(32),
+            &actions("run-script")
+        ));
     }
 
     #[test]

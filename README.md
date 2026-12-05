@@ -221,6 +221,8 @@ publishers = ["npub1..."]
 
 [install]
 user = false
+# Run post-install scripts without asking, for trusted publishers only.
+# allow_post_install_from_trusted = false
 ```
 
 When an identity is configured, `npack` reads the user's NIP-65 relay list

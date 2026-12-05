@@ -52,7 +52,7 @@ bottom). Search for the function names below instead of reading top to bottom.
 
 | Area | Where (functions / types in `npack-cli/src/main.rs`) |
 | --- | --- |
-| CLI and config | `Cli`, `Command` enum, `main` dispatch; `Config` (`~/.config/npack/config.toml`: `[network].relays`, `[storage].blossom`, `[trust].publishers`, `[install].user`, `[install].platform`, `[identity].pubkey`) |
+| CLI and config | `Cli`, `Command` enum, `main` dispatch; `Config` (`~/.config/npack/config.toml`: `[network].relays`, `[storage].blossom`, `[trust].publishers`, `[install].user`, `[install].platform`, `[install].allow_post_install_from_trusted`, `[identity].pubkey`) |
 | Core types | `Manifest`, `ResolvedRelease`, `Dependency`, `InstalledPackage`, `Lockfile`/`LockedPackage`, `ForkOf`, `AppMetadata`, `InstallInput` |
 | Packaging | `init_package`, `pack_npk`, `inspect_npk`, `load_embedded_manifest`, `extract_npk`, `unpack_command`, `appstream_xml` |
 | Manifest / event validation | `validate_manifest_metadata`, `validate_artifact_kind`, `validate_fork_of`, `ensure_installable_kind`, `verify_manifest`, `validate_dependency_declarations`, `validate_capability_declarations` |

@@ -83,6 +83,21 @@ function capabilityExplanation(capability: string): string {
   if (capability === 'post-install-script') return 'Run the package’s post-install script as you. It can create or change files in your home, and its changes are not rolled back.';
   return 'Allow this capability for this install.';
 }
+function publisherTrusted(config: Json, publisher: string): boolean {
+  const target = str(publisher);
+  if (!target) return false;
+  return asList<Json>(config.trusted_publishers).some((entry) => str(entry.publisher) === target || str(entry.npub) === target);
+}
+function autoAllowsCapability(config: Json, publisher: string, capability: string): boolean {
+  // Only the script capability is covered by this preference; a local .npk
+  // has no verified publisher and never reaches this path.
+  return capability === 'post-install-script'
+    && config.allow_post_install_from_trusted === true
+    && publisherTrusted(config, publisher);
+}
+function referencePublisher(item: Json): string {
+  return referenceParts(str(item.reference)).publisher;
+}
 function publisherShort(value: string): string { return value.startsWith('npub1') ? `${value.slice(0, 12)}…${value.slice(-6)}` : `${value.slice(0, 10)}…`; }
 function size(value: unknown): string {
   if (typeof value !== 'number' || value <= 0) return 'Size not listed';
@@ -111,7 +126,7 @@ export default function Store() {
   const [error, setError] = useState('');
   const [trustConfirm, setTrustConfirm] = useState(false);
   const [allowedCapabilities, setAllowedCapabilities] = useState<string[]>([]);
-  const [updateConfirm, setUpdateConfirm] = useState<{ items: Json[]; all: boolean } | null>(null);
+  const [updateConfirm, setUpdateConfirm] = useState<{ items: Json[]; all: boolean; manual: string[] } | null>(null);
   const [updateAllowed, setUpdateAllowed] = useState<string[]>([]);
   const [removeConfirm, setRemoveConfirm] = useState<PackageRow | null>(null);
   const [upload, setUpload] = useState<{ id: string; preview: Json } | null>(null);
@@ -239,7 +254,9 @@ export default function Store() {
   async function install(row: PackageRow, trustOnce: boolean) {
     setBusy(true); setError(''); setNotice(''); setOperation({ label: `Installing ${row.name}`, stage: 'starting' }); setTrustConfirm(false);
     try {
-      const allow = packageCapabilities(row).filter((capability) => allowedCapabilities.includes(capability));
+      const capabilities = packageCapabilities(row);
+      const auto = capabilities.filter((capability) => autoAllowsCapability(config, row.publisher, capability));
+      const allow = capabilities.filter((capability) => auto.includes(capability) || allowedCapabilities.includes(capability));
       const value = await rpc<Json>('Install', { package: `${row.publisher}/${row.name}`, relay: relays, trust_once: trustOnce && row.trust !== 'trusted' ? [row.publisher] : [], allow_capability: allow, async: true });
       await pollTransaction(value, `Installing ${row.name}`); await refreshAfterMutation(); setNotice(`${row.name} is installed.`);
       setSelected(null);
@@ -277,10 +294,17 @@ export default function Store() {
     finally { setBusy(false); }
   }
 
-  function updateRequiredCapabilities(items: Json[]): string[] {
-    const capabilities = new Set<string>();
-    for (const item of items) for (const capability of asList<string>(item.required_capabilities)) capabilities.add(capability);
-    return [...capabilities].sort();
+  function updateCapabilitySets(items: Json[]): { auto: string[]; manual: string[] } {
+    const auto = new Set<string>();
+    const manual = new Set<string>();
+    for (const item of items) {
+      const publisher = referencePublisher(item);
+      for (const capability of asList<string>(item.required_capabilities)) {
+        if (autoAllowsCapability(config, publisher, capability)) auto.add(capability);
+        else manual.add(capability);
+      }
+    }
+    return { auto: [...auto].sort(), manual: [...manual].sort() };
   }
 
   async function updateAll(allowed: string[] = []) {
@@ -307,13 +331,13 @@ export default function Store() {
   }
 
   function requestUpdate(items: Json[], all: boolean) {
-    const capabilities = updateRequiredCapabilities(items);
-    if (capabilities.length === 0) {
-      void (all ? updateAll([]) : updateOne(items[0], []));
+    const { auto, manual } = updateCapabilitySets(items);
+    if (manual.length === 0) {
+      void (all ? updateAll(auto) : updateOne(items[0], auto));
       return;
     }
-    setUpdateAllowed([]);
-    setUpdateConfirm({ items, all });
+    setUpdateAllowed(auto);
+    setUpdateConfirm({ items, all, manual });
   }
 
   async function trustPublisher(row: PackageRow) {
@@ -411,7 +435,17 @@ export default function Store() {
         {error && <div className="banner error-banner"><AlertTriangle size={17} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
         {notice && <div className="banner success-banner"><Check size={17} /><span>{notice}</span><button onClick={() => setNotice('')}><X size={16} /></button></div>}
         {operation && <div className="operation-panel" role="status" aria-live="polite"><LoaderCircle className="spin" size={18} /><div className="operation-copy"><b>{operation.label}</b><span>{progressText(operation)}</span>{operation.package && <small>{operation.package}</small>}</div><div className="operation-track"><span /></div></div>}
-        {selected ? <PackageDetails row={selected} icon={icons[str(selected.release_event_id)]} onBack={() => setSelected(null)} onInstall={() => { if (selected.trust === 'trusted' && packageCapabilities(selected).length === 0) { void install(selected, false); } else { setAllowedCapabilities([]); setTrustConfirm(true); } }} onTrust={() => void trustPublisher(selected)} busy={busy} installed={installed.some((item) => item.name === selected.name && item.publisher === selected.publisher)} />
+        {selected ? <PackageDetails row={selected} icon={icons[str(selected.release_event_id)]} onBack={() => setSelected(null)} onInstall={() => {
+  const auto = packageCapabilities(selected).filter((capability) => autoAllowsCapability(config, selected.publisher, capability));
+  const visible = packageCapabilities(selected).filter((capability) => !auto.includes(capability));
+  if (selected.trust === 'trusted' && visible.length === 0) {
+    setAllowedCapabilities(auto);
+    void install(selected, false);
+  } else {
+    setAllowedCapabilities(auto);
+    setTrustConfirm(true);
+  }
+}} onTrust={() => void trustPublisher(selected)} busy={busy} installed={installed.some((item) => item.name === selected.name && item.publisher === selected.publisher)} />
           : page === 'browse' ? <section>
             <div className="eyebrow">THE NPACK CATALOGUE</div><div className="hero-row"><div><h1>Find your next <br /><em>favourite tool.</em></h1><p>Software published on Nostr, checked before it reaches your system.</p></div><button className="file-button" onClick={() => document.getElementById('npk-file')?.click()}><Upload size={17} /> Install a .npk file</button><input id="npk-file" hidden type="file" accept=".npk" onChange={(event) => { const file = event.target.files?.[0]; if (file) void inspectFile(file); event.currentTarget.value = ''; }} /></div>
             <label className="searchbox"><Search size={19} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void browse(); }} placeholder="Search apps, tools and utilities" /><kbd>Enter</kbd></label>
@@ -422,24 +456,24 @@ export default function Store() {
           </section> : page === 'installed' ? <section><PageHeading eyebrow="YOUR LIBRARY" title="Installed software" description="The packages currently on this computer." action={<button className="quiet-button" onClick={() => void refreshInstalled()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>} />{installed.length ? <div className="installed-list">{installed.map((row) => <div className="installed-row" key={`${row.publisher}/${row.name}`}><div className="app-glyph"><Package /></div><div className="installed-info"><b>{displayName(row)}</b><span>{row.version} <i>·</i> {publisherShort(row.npub ?? row.publisher)}</span></div><button className="quiet-button danger-text" onClick={() => setRemoveConfirm(row)}><Trash2 size={15} /> Remove</button></div>)}</div> : refreshing ? <div className="empty"><LoaderCircle className="spin" /><span>Loading installed packages…</span></div> : <EmptyState title="Nothing installed yet" detail="Browse the catalogue to find software for your system." action={<button className="primary-button" onClick={() => setPage('browse')}>Explore packages</button>} />}</section>
             : page === 'updates' ? <UpdatesPage updates={updates} refreshing={refreshing} busy={busy} onCheck={() => void checkUpdates()} onUpdateAll={() => requestUpdate(updates.filter((item) => typeof item.available_version === 'string'), true)} onUpdate={(item) => requestUpdate([item], false)} onRemove={(item) => { const { name, publisher } = referenceParts(str(item.reference)); setRemoveConfirm({ name, version: str(item.current_version), publisher, app: { name } }); }} />
             : page === 'health' ? <section><PageHeading eyebrow="LOCAL SERVICE" title="System health" description="A quick check of npack’s configuration and package store." action={<button className="quiet-button" onClick={() => void runHealth()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} /> {refreshing ? 'Checking…' : 'Run check'}</button>} />{refreshing ? <div className="empty"><LoaderCircle className="spin" /><span>Running health check…</span></div> : health && <div className="health-card"><div className="health-mark"><ShieldCheck /></div><div><b>{health.healthy === true ? 'Everything looks good' : 'Review these findings'}</b><p>{asList<Json>(health.findings).length} checks from the npack service</p></div></div>}{!refreshing && <Findings value={health} />}</section>
-            : <Settings config={config} busy={busy} onSave={async (relaysText, blossomText) => {
+            : <Settings config={config} busy={busy} onSave={async (relaysText, blossomText, allowPostInstall) => {
                 setBusy(true); setError(''); setNotice('');
-                try { const saved = await rpc<Json>('SaveConfig', { relays: relaysText.split('\n').map((x) => x.trim()).filter(Boolean), blossom: blossomText.split('\n').map((x) => x.trim()).filter(Boolean) }); setConfig(saved); setNotice('Preferences saved.'); void browse(true, category, query, asList<string>(saved.relays)); }
+                try { const saved = await rpc<Json>('SaveConfig', { relays: relaysText.split('\n').map((x) => x.trim()).filter(Boolean), blossom: blossomText.split('\n').map((x) => x.trim()).filter(Boolean), allow_post_install_from_trusted: allowPostInstall }); setConfig(saved); setNotice('Preferences saved.'); void browse(true, category, query, asList<string>(saved.relays)); }
                 catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not save preferences.'); }
                 finally { setBusy(false); }
               }} />}
       </div>
     </main>
-    {trustConfirm && selected && <Modal title="Review before installing" close={() => setTrustConfirm(false)}>{selected.trust !== 'trusted' && <div className="trust-note"><ShieldCheck size={20} /><div><b>This publisher isn’t in your trusted list.</b><p>npack verifies the publisher’s signed release and checks the downloaded file’s SHA-256. Trust confirms who published it; it does not guarantee that the software is safe.</p></div></div>}<div className="publisher-card"><span className="publisher-avatar">{displayName(selected).slice(0, 1).toUpperCase()}</span><div><b>{displayName(selected)}</b><small>{selected.npub ?? publisherShort(selected.publisher)}</small></div><span className={`badge ${selected.trust === 'trusted' ? 'trusted' : 'unknown'}`}>{selected.trust === 'trusted' ? 'TRUSTED' : 'UNTRUSTED'}</span></div>{packageCapabilities(selected).map((capability) => <label className="capability-choice" key={capability}><input type="checkbox" checked={allowedCapabilities.includes(capability)} onChange={(event) => setAllowedCapabilities(event.target.checked ? [...allowedCapabilities, capability] : allowedCapabilities.filter((item) => item !== capability))} /><span>Allow <b>{capability}</b>. {capabilityExplanation(capability)}</span></label>)}<div className="modal-actions"><button className="quiet-button" onClick={() => { setTrustConfirm(false); setAllowedCapabilities([]); }}>Cancel</button><button className="primary-button" onClick={() => void install(selected, selected.trust !== 'trusted')} disabled={busy || packageCapabilities(selected).some((capability) => !allowedCapabilities.includes(capability))}>{busy ? 'Installing…' : selected.trust === 'trusted' ? 'Install with approval' : 'Trust once and install'}</button></div></Modal>}
+    {trustConfirm && selected && <Modal title="Review before installing" close={() => setTrustConfirm(false)}>{selected.trust !== 'trusted' && <div className="trust-note"><ShieldCheck size={20} /><div><b>This publisher isn’t in your trusted list.</b><p>npack verifies the publisher’s signed release and checks the downloaded file’s SHA-256. Trust confirms who published it; it does not guarantee that the software is safe.</p></div></div>}<div className="publisher-card"><span className="publisher-avatar">{displayName(selected).slice(0, 1).toUpperCase()}</span><div><b>{displayName(selected)}</b><small>{selected.npub ?? publisherShort(selected.publisher)}</small></div><span className={`badge ${selected.trust === 'trusted' ? 'trusted' : 'unknown'}`}>{selected.trust === 'trusted' ? 'TRUSTED' : 'UNTRUSTED'}</span></div>{packageCapabilities(selected).filter((capability) => !autoAllowsCapability(config, selected.publisher, capability)).map((capability) => <label className="capability-choice" key={capability}><input type="checkbox" checked={allowedCapabilities.includes(capability)} onChange={(event) => setAllowedCapabilities(event.target.checked ? [...allowedCapabilities, capability] : allowedCapabilities.filter((item) => item !== capability))} /><span>Allow <b>{capability}</b>. {capabilityExplanation(capability)}</span></label>)}<div className="modal-actions"><button className="quiet-button" onClick={() => { setTrustConfirm(false); setAllowedCapabilities([]); }}>Cancel</button><button className="primary-button" onClick={() => void install(selected, selected.trust !== 'trusted')} disabled={busy || packageCapabilities(selected).filter((capability) => !autoAllowsCapability(config, selected.publisher, capability)).some((capability) => !allowedCapabilities.includes(capability))}>{busy ? 'Installing…' : selected.trust === 'trusted' ? 'Install with approval' : 'Trust once and install'}</button></div></Modal>}
     {updateConfirm && (() => {
-      const capabilities = updateRequiredCapabilities(updateConfirm.items);
+      const capabilities = updateConfirm.manual;
       const name = updateConfirm.all ? 'all available updates' : (referenceParts(str(updateConfirm.items[0]?.reference)).name || 'this package');
       return <Modal title={updateConfirm.all ? 'Review before updating' : `Update ${name}`} close={() => { setUpdateConfirm(null); setUpdateAllowed([]); }}>
-        <p className="modal-copy">The new version{updateConfirm.all ? 's' : ''} of {name} needs permission for these post-install actions.</p>
+        <p className="modal-copy">The new version{updateConfirm.all ? 's' : ''} of {name} needs permission for these post-install actions. Capabilities already allowed by Preferences are not listed.</p>
         {capabilities.map((capability) => <label className="capability-choice" key={capability}><input type="checkbox" checked={updateAllowed.includes(capability)} onChange={(event) => setUpdateAllowed(event.target.checked ? [...updateAllowed, capability] : updateAllowed.filter((item) => item !== capability))} /><span>Allow <b>{capability}</b>. {capabilityExplanation(capability)}</span></label>)}
         <div className="modal-actions">
           <button className="quiet-button" onClick={() => { setUpdateConfirm(null); setUpdateAllowed([]); }}>Cancel</button>
-          <button className="primary-button" onClick={() => { const pending = updateConfirm; setUpdateConfirm(null); setUpdateAllowed([]); if (pending.all) void updateAll(updateAllowed); else void updateOne(pending.items[0], updateAllowed); }} disabled={busy || capabilities.some((capability) => !updateAllowed.includes(capability))}>{busy ? 'Updating…' : updateConfirm.all ? 'Update all with approval' : 'Update with approval'}</button>
+          <button className="primary-button" onClick={() => { const pending = updateConfirm; setUpdateConfirm(null); const allow = updateAllowed; setUpdateAllowed([]); if (pending.all) void updateAll(allow); else void updateOne(pending.items[0], allow); }} disabled={busy || capabilities.some((capability) => !updateAllowed.includes(capability))}>{busy ? 'Updating…' : updateConfirm.all ? 'Update all with approval' : 'Update with approval'}</button>
         </div>
       </Modal>;
     })()}
@@ -575,10 +609,12 @@ function UpdatesPage({ updates, refreshing, busy, onCheck, onUpdateAll, onUpdate
 
 function EmptyState({ title, detail, action }: { title: string; detail: string; action: React.ReactNode }) { return <div className="empty-state"><span className="empty-icon"><Heart size={19} /></span><b>{title}</b><p>{detail}</p>{action}</div>; }
 function Findings({ value }: { value: Json | null }) { const findings = asList<Json>(value?.findings); return <div className="findings">{findings.map((item, index) => <div key={`${str(item.title)}-${index}`} className="finding"><span className={`finding-dot ${item.level === 'fail' ? 'fail' : item.level === 'warn' ? 'warn' : ''}`} /><div><b>{str(item.title)}</b>{typeof item.detail === 'string' && <p>{item.detail}</p>}{typeof item.fix === 'string' && <small>Suggested fix: {item.fix}</small>}</div><span className="finding-level">{str(item.level).toUpperCase()}</span></div>)}</div>; }
-function Settings({ config, busy, onSave }: { config: Json; busy: boolean; onSave: (relays: string, blossom: string) => Promise<void> }) {
+function Settings({ config, busy, onSave }: { config: Json; busy: boolean; onSave: (relays: string, blossom: string, allowPostInstall: boolean) => Promise<void> }) {
   const [relays, setRelays] = useState(asList<string>(config.relays).join('\n'));
   const [servers, setServers] = useState(asList<string>(config.blossom).join('\n'));
-  useEffect(() => { setRelays(asList<string>(config.relays).join('\n')); setServers(asList<string>(config.blossom).join('\n')); }, [config]);
-  return <section><PageHeading eyebrow="YOUR PREFERENCES" title="Preferences" description="Choose where npack discovers releases and retrieves package files." /><div className="settings-panel"><label>Discovery relays<span>One ws:// or wss:// relay per line.</span><textarea value={relays} onChange={(event) => setRelays(event.target.value)} rows={5} /></label><label>Download servers<span>Blossom servers, one URL per line.</span><textarea value={servers} onChange={(event) => setServers(event.target.value)} rows={4} /></label><div className="security-copy"><ShieldCheck size={18} /><span>Every release signature and artifact hash is checked by npack before installation.</span></div><button className="primary-button" onClick={() => void onSave(relays, servers)} disabled={busy}>{busy ? 'Saving…' : 'Save preferences'}</button></div></section>;
+  const [allowPostInstall, setAllowPostInstall] = useState(config.allow_post_install_from_trusted === true);
+  useEffect(() => { setRelays(asList<string>(config.relays).join('\n')); setServers(asList<string>(config.blossom).join('\n')); setAllowPostInstall(config.allow_post_install_from_trusted === true); }, [config]);
+  const trustedCount = asList<Json>(config.trusted_publishers).length;
+  return <section><PageHeading eyebrow="YOUR PREFERENCES" title="Preferences" description="Choose where npack discovers releases and retrieves package files." /><div className="settings-panel"><label>Discovery relays<span>One ws:// or wss:// relay per line.</span><textarea value={relays} onChange={(event) => setRelays(event.target.value)} rows={5} /></label><label>Download servers<span>Blossom servers, one URL per line.</span><textarea value={servers} onChange={(event) => setServers(event.target.value)} rows={4} /></label><label className="settings-toggle"><input type="checkbox" checked={allowPostInstall} onChange={(event) => setAllowPostInstall(event.target.checked)} disabled={trustedCount === 0} /><span><b>Always allow post-install scripts from trusted publishers</b><small>{trustedCount === 0 ? 'Trust a publisher from a package page first; this setting does nothing while your trusted list is empty.' : `Skips the post-install-script checkbox for the ${trustedCount === 1 ? 'publisher' : `${trustedCount} publishers`} you trust. Untrusted publishers still ask, and service-manager always asks.`}</small></span></label><div className="security-copy"><ShieldCheck size={18} /><span>Every release signature and artifact hash is checked by npack before installation.</span></div><button className="primary-button" onClick={() => void onSave(relays, servers, allowPostInstall)} disabled={busy}>{busy ? 'Saving…' : 'Save preferences'}</button></div></section>;
 }
 function Modal({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) { return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-heading"><h2>{title}</h2><button className="icon-button" onClick={close} aria-label="Close"><X size={18} /></button></div>{children}</section></div>; }
