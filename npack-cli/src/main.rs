@@ -5,6 +5,8 @@ use clap_mangen::Man;
 use futures_util::StreamExt;
 use goblin::Object;
 
+mod nip82;
+mod nsite;
 mod pathcheck;
 mod templates;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -1134,6 +1136,10 @@ struct InstalledPackage {
     version: String,
     sha256: String,
     artifact: PathBuf,
+    #[serde(default = "default_format")]
+    format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_id: Option<String>,
     #[serde(default)]
     dependencies: Vec<Dependency>,
     #[serde(default)]
@@ -3727,7 +3733,7 @@ async fn resolve_release(
     target_arch: &str,
     target_platform: Option<&str>,
 ) -> Result<ResolvedRelease> {
-    let release = fetch_verified_release(
+    match fetch_verified_release(
         client,
         name,
         publisher,
@@ -3738,8 +3744,34 @@ async fn resolve_release(
         target_arch,
         target_platform,
     )
-    .await?;
-    finish_resolved_release(client, root, release, trusted_publishers).await
+    .await
+    {
+        Ok(release) => finish_resolved_release(client, root, release, trusted_publishers).await,
+        Err(native_err) => {
+            if locked_package.is_some() {
+                return Err(native_err);
+            }
+            match fetch_verified_nip82_asset(
+                client,
+                name,
+                publisher,
+                requirement,
+                trusted_publishers,
+                target_os,
+                target_arch,
+            )
+            .await
+            {
+                Ok(asset) => Ok(nip82_resolved_release(&asset, trusted_publishers)),
+                Err(_) => {
+                    match fetch_verified_nsite(client, name, publisher, trusted_publishers).await {
+                        Ok(site) => Ok(nsite_resolved_release(&site, trusted_publishers)),
+                        Err(_) => Err(native_err),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Resolves exactly the release event `release_id`, applying the same
@@ -3847,7 +3879,7 @@ fn resolve_release_locally(
 ) -> Option<ResolvedRelease> {
     let catalogue = load_catalogue(catalogue_root).ok().flatten()?;
     let revoked = revocation_pairs(&catalogue.revocations);
-    let release = select_release(
+    let release = match select_release(
         catalogue.releases,
         &revoked,
         name,
@@ -3858,7 +3890,24 @@ fn resolve_release_locally(
         target_os,
         target_arch,
         target_platform,
-    )?;
+    ) {
+        Some(release) => release,
+        None => {
+            if let Some(asset) = select_nip82_asset(
+                &catalogue.nip82_events,
+                name,
+                publisher,
+                requirement,
+                trusted_publishers,
+                target_os,
+                target_arch,
+            ) {
+                return Some(nip82_resolved_release(&asset, trusted_publishers));
+            }
+            let site = select_nsite(&catalogue.nsite_events, name, publisher, trusted_publishers)?;
+            return Some(nsite_resolved_release(&site, trusted_publishers));
+        }
+    };
     let artifact_id = tag_value(&release, "artifact")?.parse::<EventId>().ok()?;
     let artifact_event = load_cached_artifact(root, artifact_id).ok()?;
     let artifact_urls = artifact_event
@@ -3912,6 +3961,344 @@ fn build_resolved_release(
             revoked: false,
         },
     })
+}
+
+fn nip82_app_metadata(asset: &nip82::Nip82ResolvedAsset) -> AppMetadata {
+    AppMetadata {
+        summary: asset.summary.clone(),
+        description: asset.description.clone(),
+        homepage: asset.homepage.clone(),
+        license: asset.license.clone(),
+        categories: asset.categories.clone(),
+        icon: None,
+        screenshots: asset.screenshots.clone(),
+        desktop_file: None,
+        icon_blob: None,
+        release_notes: asset.release_notes.clone(),
+        support_url: None,
+        download_size: asset.size,
+        installed_size: None,
+        release_date: None,
+        install_inputs: Vec::new(),
+    }
+}
+
+fn nip82_manifest(asset: &nip82::Nip82ResolvedAsset) -> Manifest {
+    let ext = if asset.format == "flatpak" {
+        "flatpak"
+    } else {
+        "AppImage"
+    };
+    Manifest {
+        publisher: asset.publisher.clone(),
+        name: asset.identifier.clone(),
+        version: asset.version.clone(),
+        artifact: PathBuf::from(format!("{}.{}", asset.identifier, ext)),
+        sha256: asset.sha256.clone(),
+        dependencies: Vec::new(),
+        conflicts: Vec::new(),
+        artifact_event: Some(asset.asset_event.id.to_hex()),
+        repo: asset.repository.clone(),
+        commit: None,
+        os: asset.os.clone(),
+        arch: asset.arch.clone(),
+        format: asset.format.clone(),
+        platforms: nip82::os_arch_to_platform(&asset.os, &asset.arch)
+            .into_iter()
+            .collect(),
+        kind: None,
+        fork_of: None,
+        runtime_requires: Vec::new(),
+        provides: Vec::new(),
+        post_install: Vec::new(),
+        app: nip82_app_metadata(asset),
+    }
+}
+
+fn nip82_resolved_release(
+    asset: &nip82::Nip82ResolvedAsset,
+    trusted_publishers: &[String],
+) -> ResolvedRelease {
+    let manifest = nip82_manifest(asset);
+    let publisher_trusted = trusted_publishers.is_empty()
+        || trusted_publishers
+            .iter()
+            .any(|trusted| trusted == &asset.publisher);
+    let app = Some(AppListing::from_app(&manifest.app)).filter(|listing| !listing.is_empty());
+    ResolvedRelease {
+        publisher: manifest.publisher,
+        name: manifest.name,
+        version: manifest.version,
+        sha256: manifest.sha256,
+        os: manifest.os,
+        arch: manifest.arch,
+        format: manifest.format,
+        platforms: manifest.platforms,
+        kind: manifest.kind,
+        fork_of: manifest.fork_of,
+        artifact_urls: asset.urls.clone(),
+        dependencies: manifest.dependencies,
+        conflicts: manifest.conflicts,
+        runtime_requires: manifest.runtime_requires,
+        provides: manifest.provides,
+        install_inputs: manifest.app.install_inputs,
+        release_event_id: asset.release_event.id.to_hex(),
+        artifact_event_id: asset.asset_event.id.to_hex(),
+        app,
+        details: asset.repository.as_ref().map(|repo| ReleaseDetails {
+            repo: Some(repo.clone()),
+            ..ReleaseDetails::default()
+        }),
+        verification: VerificationResult {
+            release_signature_valid: true,
+            artifact_event_signature_valid: true,
+            release_event_is_v1: true,
+            publisher_trusted,
+            revoked: false,
+        },
+    }
+}
+
+fn nip82_search_result(asset: &nip82::Nip82ResolvedAsset) -> SearchResult {
+    let app_meta = nip82_app_metadata(asset);
+    SearchResult {
+        release_event_id: asset.release_event.id.to_hex(),
+        publisher: asset.publisher.clone(),
+        name: asset.identifier.clone(),
+        version: asset.version.clone(),
+        sha256: asset.sha256.clone(),
+        content: asset.release_notes.clone().unwrap_or_default(),
+        platforms: nip82::os_arch_to_platform(&asset.os, &asset.arch)
+            .into_iter()
+            .collect(),
+        kind: None,
+        fork_of: None,
+        app: Some(AppListing::from_app(&app_meta)).filter(|listing| !listing.is_empty()),
+        published_at: asset.release_event.created_at.as_secs(),
+        compatible: true,
+        details: asset.repository.as_ref().map(|repo| ReleaseDetails {
+            repo: Some(repo.clone()),
+            ..ReleaseDetails::default()
+        }),
+        provides: Vec::new(),
+    }
+}
+
+fn select_nip82_asset(
+    events: &[Event],
+    name: &str,
+    publisher: Option<&str>,
+    requirement: Option<&str>,
+    trusted_publishers: &[String],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<nip82::Nip82ResolvedAsset> {
+    let req = requirement.and_then(|r| VersionReq::parse(r).ok());
+    let has_flatpak = find_in_path("flatpak", &std::env::var("PATH").unwrap_or_default()).is_some();
+    let mut candidates: Vec<nip82::Nip82ResolvedAsset> =
+        nip82::resolve_nip82_events(events, target_os, target_arch, trusted_publishers)
+            .into_iter()
+            .filter(|asset| asset.identifier == name)
+            .filter(|asset| publisher.is_none_or(|p| p == asset.publisher))
+            .filter(|asset| {
+                req.as_ref().is_none_or(|req| {
+                    Version::parse(&asset.version)
+                        .map(|v| req.matches(&v))
+                        .unwrap_or(false)
+                })
+            })
+            .collect();
+    candidates.sort_by(|a, b| {
+        let va = Version::parse(&a.version).ok();
+        let vb = Version::parse(&b.version).ok();
+        vb.cmp(&va).then_with(|| {
+            let pa = if has_flatpak && a.format == "flatpak" {
+                0
+            } else if a.format == "appimage" {
+                1
+            } else {
+                2
+            };
+            let pb = if has_flatpak && b.format == "flatpak" {
+                0
+            } else if b.format == "appimage" {
+                1
+            } else {
+                2
+            };
+            pa.cmp(&pb)
+        })
+    });
+    candidates.into_iter().next()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_verified_nip82_asset(
+    client: &Client,
+    name: &str,
+    publisher: Option<&str>,
+    requirement: Option<&str>,
+    trusted_publishers: &[String],
+    target_os: &str,
+    target_arch: &str,
+) -> Result<nip82::Nip82ResolvedAsset> {
+    let author = publisher.and_then(|p| PublicKey::parse(p).ok());
+    let mut events = Vec::new();
+    for kind in [
+        nip82::APP_KIND,
+        nip82::RELEASE_KIND,
+        nip82::ASSET_KIND,
+        nip82::DELETION_KIND,
+    ] {
+        let mut filter = Filter::new().kind(Kind::Custom(kind));
+        if let Some(pk) = author {
+            filter = filter.author(pk);
+        }
+        if kind == nip82::APP_KIND {
+            filter = filter.identifier(name);
+        }
+        if let Ok(found) = fetch_events_paged(client, filter).await {
+            events.extend(found);
+        }
+    }
+    select_nip82_asset(
+        &events,
+        name,
+        publisher,
+        requirement,
+        trusted_publishers,
+        target_os,
+        target_arch,
+    )
+    .with_context(|| format!("no verified NIP-82 release found for {name}"))
+}
+
+fn nsite_manifest(site: &nsite::NsiteResolvedSite) -> Manifest {
+    let pkg_name = site.dtag.clone().unwrap_or_else(|| site.host.clone());
+    Manifest {
+        publisher: site.publisher.clone(),
+        name: pkg_name,
+        version: format!("0.0.{}", site.created_at),
+        artifact: PathBuf::from(format!("{}.nsite.json", site.host)),
+        sha256: site.manifest_sha256.clone(),
+        dependencies: Vec::new(),
+        conflicts: Vec::new(),
+        artifact_event: None,
+        repo: None,
+        commit: None,
+        os: "any".into(),
+        arch: "any".into(),
+        format: "nsite".into(),
+        platforms: Vec::new(),
+        kind: None,
+        fork_of: None,
+        runtime_requires: Vec::new(),
+        provides: Vec::new(),
+        post_install: Vec::new(),
+        app: AppMetadata {
+            summary: site.description.clone().or_else(|| site.title.clone()),
+            description: site.description.clone(),
+            homepage: Some(format!("nsite://{}/", site.host)),
+            ..AppMetadata::default()
+        },
+    }
+}
+
+fn nsite_resolved_release(
+    site: &nsite::NsiteResolvedSite,
+    trusted_publishers: &[String],
+) -> ResolvedRelease {
+    let manifest = nsite_manifest(site);
+    let publisher_trusted = trusted_publishers.is_empty()
+        || trusted_publishers
+            .iter()
+            .any(|trusted| trusted == &site.publisher);
+    let app = Some(AppListing::from_app(&manifest.app)).filter(|listing| !listing.is_empty());
+    ResolvedRelease {
+        publisher: manifest.publisher,
+        name: manifest.name,
+        version: manifest.version,
+        sha256: manifest.sha256,
+        os: manifest.os,
+        arch: manifest.arch,
+        format: manifest.format,
+        platforms: manifest.platforms,
+        kind: manifest.kind,
+        fork_of: manifest.fork_of,
+        artifact_urls: site.servers.clone(),
+        dependencies: manifest.dependencies,
+        conflicts: manifest.conflicts,
+        runtime_requires: manifest.runtime_requires,
+        provides: manifest.provides,
+        install_inputs: manifest.app.install_inputs,
+        release_event_id: site.event.id.to_hex(),
+        artifact_event_id: site.event.id.to_hex(),
+        app,
+        details: None,
+        verification: VerificationResult {
+            release_signature_valid: true,
+            artifact_event_signature_valid: true,
+            release_event_is_v1: true,
+            publisher_trusted,
+            revoked: false,
+        },
+    }
+}
+
+fn nsite_search_result(site: &nsite::NsiteResolvedSite) -> SearchResult {
+    let manifest = nsite_manifest(site);
+    SearchResult {
+        release_event_id: site.event.id.to_hex(),
+        publisher: site.publisher.clone(),
+        name: manifest.name,
+        version: manifest.version,
+        sha256: site.manifest_sha256.clone(),
+        content: site.description.clone().unwrap_or_default(),
+        platforms: Vec::new(),
+        kind: Some("nsite".into()),
+        fork_of: None,
+        app: Some(AppListing::from_app(&manifest.app)).filter(|listing| !listing.is_empty()),
+        published_at: site.created_at,
+        compatible: true,
+        details: None,
+        provides: Vec::new(),
+    }
+}
+
+fn select_nsite(
+    events: &[Event],
+    name: &str,
+    publisher: Option<&str>,
+    trusted_publishers: &[String],
+) -> Option<nsite::NsiteResolvedSite> {
+    nsite::resolve_nsite_events(events, trusted_publishers)
+        .into_iter()
+        .filter(|site| publisher.is_none_or(|p| p == site.publisher))
+        .find(|site| site.dtag.as_deref() == Some(name) || site.host == name)
+}
+
+async fn fetch_verified_nsite(
+    client: &Client,
+    name: &str,
+    publisher: Option<&str>,
+    trusted_publishers: &[String],
+) -> Result<nsite::NsiteResolvedSite> {
+    let author = publisher.and_then(|p| PublicKey::parse(p).ok());
+    let mut events = Vec::new();
+    for kind in [nsite::NAMED_KIND, nsite::ROOT_KIND, nsite::DELETION_KIND] {
+        let mut filter = Filter::new().kind(Kind::Custom(kind));
+        if let Some(pk) = author {
+            filter = filter.author(pk);
+        }
+        if kind == nsite::NAMED_KIND {
+            filter = filter.identifier(name);
+        }
+        if let Ok(found) = fetch_events_paged(client, filter).await {
+            events.extend(found);
+        }
+    }
+    select_nsite(&events, name, publisher, trusted_publishers)
+        .with_context(|| format!("no verified NIP-5A nsite found for {name}"))
 }
 
 struct ResolveClosureState<'a> {
@@ -4225,7 +4612,12 @@ fn install_remote_package<'a, 'b>(
         if let Some(control) = &state.control {
             control.set_progress("resolving", Some(&install_key), None);
         }
-        let release = if state.offline {
+        enum RemoteSource {
+            Native,
+            Nip82(Box<nip82::Nip82ResolvedAsset>),
+            Nsite(Box<nsite::NsiteResolvedSite>),
+        }
+        let (release, artifact_event, remote_source) = if state.offline {
             let package = locked_package.context("offline installs require a lockfile")?;
             let release = load_cached_release(state.root, package)?;
             if let Some(requirement) = &requirement {
@@ -4237,9 +4629,13 @@ fn install_remote_package<'a, 'b>(
                     bail!("cached release does not satisfy requirement {requirement}");
                 }
             }
-            release
+            let artifact_event_id = tag_value(&release, "artifact")
+                .context("release has no artifact event")?
+                .parse::<EventId>()?;
+            let artifact_event = load_cached_artifact(state.root, artifact_event_id)?;
+            (release, artifact_event, RemoteSource::Native)
         } else {
-            fetch_verified_release(
+            match fetch_verified_release(
                 state.client,
                 &name,
                 publisher.as_deref(),
@@ -4250,20 +4646,53 @@ fn install_remote_package<'a, 'b>(
                 ARCH,
                 state.platform,
             )
-            .await?
-        };
-        if !state.offline {
-            cache_release(state.root, &release)?;
-        }
-        let artifact_event = if state.offline {
-            let artifact_event_id = tag_value(&release, "artifact")
-                .context("release has no artifact event")?
-                .parse::<EventId>()?;
-            load_cached_artifact(state.root, artifact_event_id)?
-        } else {
-            let artifact_event = fetch_verified_artifact_event(state.client, &release).await?;
-            cache_artifact(state.root, &artifact_event)?;
-            artifact_event
+            .await
+            {
+                Ok(release) => {
+                    cache_release(state.root, &release)?;
+                    let artifact_event =
+                        fetch_verified_artifact_event(state.client, &release).await?;
+                    cache_artifact(state.root, &artifact_event)?;
+                    (release, artifact_event, RemoteSource::Native)
+                }
+                Err(native_err) => {
+                    if locked_package.is_some() {
+                        return Err(native_err);
+                    }
+                    if let Ok(asset) = fetch_verified_nip82_asset(
+                        state.client,
+                        &name,
+                        publisher.as_deref(),
+                        requirement.as_deref(),
+                        state.trusted_publishers,
+                        OS,
+                        ARCH,
+                    )
+                    .await
+                    {
+                        (
+                            asset.release_event.clone(),
+                            asset.asset_event.clone(),
+                            RemoteSource::Nip82(Box::new(asset)),
+                        )
+                    } else if let Ok(site) = fetch_verified_nsite(
+                        state.client,
+                        &name,
+                        publisher.as_deref(),
+                        state.trusted_publishers,
+                    )
+                    .await
+                    {
+                        (
+                            site.event.clone(),
+                            site.event.clone(),
+                            RemoteSource::Nsite(Box::new(site)),
+                        )
+                    } else {
+                        return Err(native_err);
+                    }
+                }
+            }
         };
         if let Some(spinner) = resolving_spinner {
             spinner.finish(&format!(
@@ -4271,75 +4700,121 @@ fn install_remote_package<'a, 'b>(
                 resolve_started.elapsed().as_secs_f32()
             ));
         }
-        let (sha256, manifest) = resolved_manifest(&release, &artifact_event)?;
+        let (sha256, manifest) = match &remote_source {
+            RemoteSource::Nip82(asset) => (asset.sha256.clone(), nip82_manifest(asset)),
+            RemoteSource::Nsite(site) => (site.manifest_sha256.clone(), nsite_manifest(site)),
+            RemoteSource::Native => resolved_manifest(&release, &artifact_event)?,
+        };
         ensure_installable_kind(&manifest)?;
         let expected: Sha256Hash = sha256.parse()?;
         let staging = state.root.join("downloads").join(&sha256);
         fs::create_dir_all(&staging)?;
         let artifact_path = staging.join("artifact");
-        if !artifact_path.exists() {
-            if state.offline {
-                bail!("offline artifact cache is missing for SHA-256 {sha256}");
+        if let RemoteSource::Nsite(site) = &remote_source {
+            let nsite_files_dir = staging.join("nsite-files");
+            fs::create_dir_all(&nsite_files_dir)?;
+            let mut server_urls = site.servers.clone();
+            if let Ok(discovered) = discover_blossom_servers(state.client, &release.pubkey).await {
+                server_urls.extend(discovered);
             }
-            let urls = collect_artifact_urls(
-                state.client,
-                &release.pubkey,
-                &artifact_event,
-                state.blossom_servers,
-            )
-            .await;
-            if urls.is_empty() {
-                bail!("artifact event has no URL");
+            server_urls.extend(state.blossom_servers.iter().cloned());
+            server_urls.sort();
+            server_urls.dedup();
+            if server_urls.is_empty() {
+                bail!("nsite has no Blossom server URLs");
             }
-            let download_message = format!(
-                "Downloading {}/{} {} ({} mirror(s))",
-                display_publisher(&manifest.publisher),
-                manifest.name,
-                manifest.version,
-                urls.len()
-            );
-            let interactive = std::io::stderr().is_terminal();
-            if !interactive {
-                eprint!("{download_message}...");
-                io::stderr().flush()?;
-            }
-            if let Some(control) = &state.control {
-                control.set_progress(
-                    "downloading",
-                    Some(&install_key),
-                    Some(format!("{} mirror(s)", urls.len())),
-                );
-            }
-            let started = Instant::now();
-            let server_urls = artifact_download_targets(&urls);
-            let bar = download_progress_bar(download_message.clone());
-            let bytes = download_matching_blob(&server_urls, expected, &bar).await;
-            bar.finish_and_clear();
-            let Some(bytes) = bytes else {
-                if interactive {
-                    eprintln!("{download_message}... failed");
-                } else {
-                    eprintln!(" failed");
+            let targets = artifact_download_targets(&server_urls);
+            let bar = download_progress_bar(format!(
+                "Downloading nsite {} ({} file(s))",
+                site.host,
+                site.files.len()
+            ));
+            for file in &site.files {
+                let rel = file.path.trim_start_matches('/');
+                if rel.is_empty() {
+                    continue;
                 }
-                bail!("no artifact mirror returned the expected SHA-256");
-            };
-            if interactive {
-                eprintln!(
-                    "{download_message}... done in {:.1}s ({} bytes)",
-                    started.elapsed().as_secs_f32(),
-                    bytes.len()
-                );
-            } else {
-                eprintln!(
-                    " done in {:.1}s ({} bytes)",
-                    started.elapsed().as_secs_f32(),
-                    bytes.len()
-                );
+                let dest = nsite_files_dir.join(rel);
+                let file_hash: Sha256Hash = file.sha256.parse()?;
+                if !dest.exists() || Sha256Hash::hash(&fs::read(&dest)?) != file_hash {
+                    let bytes = download_matching_blob(&targets, file_hash, &bar)
+                        .await
+                        .with_context(|| {
+                            format!("no Blossom mirror returned {} ({})", file.path, file.sha256)
+                        })?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&dest, bytes)?;
+                }
             }
-            fs::write(&artifact_path, bytes)?;
-        }
-        if Sha256Hash::hash(&fs::read(&artifact_path)?) != expected {
-            bail!("cached artifact hash does not match release");
+            bar.finish_and_clear();
+            fs::write(&artifact_path, serde_json::to_vec_pretty(&site.event)?)?;
+        } else {
+            if !artifact_path.exists() {
+                if state.offline {
+                    bail!("offline artifact cache is missing for SHA-256 {sha256}");
+                }
+                let urls = collect_artifact_urls(
+                    state.client,
+                    &release.pubkey,
+                    &artifact_event,
+                    state.blossom_servers,
+                )
+                .await;
+                if urls.is_empty() {
+                    bail!("artifact event has no URL");
+                }
+                let download_message = format!(
+                    "Downloading {}/{} {} ({} mirror(s))",
+                    display_publisher(&manifest.publisher),
+                    manifest.name,
+                    manifest.version,
+                    urls.len()
+                );
+                let interactive = std::io::stderr().is_terminal();
+                if !interactive {
+                    eprint!("{download_message}...");
+                    io::stderr().flush()?;
+                }
+                if let Some(control) = &state.control {
+                    control.set_progress(
+                        "downloading",
+                        Some(&install_key),
+                        Some(format!("{} mirror(s)", urls.len())),
+                    );
+                }
+                let started = Instant::now();
+                let server_urls = artifact_download_targets(&urls);
+                let bar = download_progress_bar(download_message.clone());
+                let bytes = download_matching_blob(&server_urls, expected, &bar).await;
+                bar.finish_and_clear();
+                let Some(bytes) = bytes else {
+                    if interactive {
+                        eprintln!("{download_message}... failed");
+                    } else {
+                        eprintln!(" failed");
+                    }
+                    bail!("no artifact mirror returned the expected SHA-256");
+                };
+                if interactive {
+                    eprintln!(
+                        "{download_message}... done in {:.1}s ({} bytes)",
+                        started.elapsed().as_secs_f32(),
+                        bytes.len()
+                    );
+                } else {
+                    eprintln!(
+                        " done in {:.1}s ({} bytes)",
+                        started.elapsed().as_secs_f32(),
+                        bytes.len()
+                    );
+                }
+                fs::write(&artifact_path, bytes)?;
+            }
+            if Sha256Hash::hash(&fs::read(&artifact_path)?) != expected {
+                bail!("cached artifact hash does not match release");
+            }
         }
         let canonical_key = format!("{}/{}", manifest.publisher, manifest.name);
         for (selected_key, selected_manifest) in &state.selected {
@@ -4788,6 +5263,10 @@ struct Catalogue {
     created_at: u64,
     releases: Vec<Event>,
     revocations: Vec<Event>,
+    #[serde(default)]
+    nip82_events: Vec<Event>,
+    #[serde(default)]
+    nsite_events: Vec<Event>,
 }
 
 fn revocation_pairs(events: &[Event]) -> Vec<(String, String)> {
@@ -4821,10 +5300,11 @@ fn load_catalogue(root: &Path) -> Result<Option<Catalogue>> {
 /// gets an error saying why.
 fn save_refreshed_catalogue(root: &Path, fresh: &Catalogue) -> Result<()> {
     if fresh.releases.is_empty()
-        && load_catalogue(root)
-            .ok()
-            .flatten()
-            .is_some_and(|old| !old.releases.is_empty())
+        && fresh.nip82_events.is_empty()
+        && fresh.nsite_events.is_empty()
+        && load_catalogue(root).ok().flatten().is_some_and(|old| {
+            !old.releases.is_empty() || !old.nip82_events.is_empty() || !old.nsite_events.is_empty()
+        })
     {
         bail!("the relays returned no releases (are they reachable?); keeping the previous list");
     }
@@ -4834,10 +5314,14 @@ fn save_refreshed_catalogue(root: &Path, fresh: &Catalogue) -> Result<()> {
         created_at: fresh.created_at,
         releases: fresh.releases.clone(),
         revocations: fresh.revocations.clone(),
+        nip82_events: fresh.nip82_events.clone(),
+        nsite_events: fresh.nsite_events.clone(),
     };
     if let Ok(Some(old)) = load_catalogue(root) {
         merge_events(&mut merged.releases, old.releases);
         merge_events(&mut merged.revocations, old.revocations);
+        merge_events(&mut merged.nip82_events, old.nip82_events);
+        merge_events(&mut merged.nsite_events, old.nsite_events);
     }
     save_catalogue(root, &merged)
 }
@@ -4886,12 +5370,52 @@ async fn fetch_catalogue_from_relays(
             .filter(|event| event.verify().is_ok())
             .filter(revocation_event_is_v1)
             .collect::<Vec<_>>();
+    let mut nip82_events = Vec::new();
+    for kind in [nip82::APP_KIND, nip82::RELEASE_KIND, nip82::ASSET_KIND] {
+        if let Ok(found) = fetch_events_paged(&client, Filter::new().kind(Kind::Custom(kind))).await
+        {
+            nip82_events.extend(found.into_iter().filter(|event| event.verify().is_ok()));
+        }
+    }
+    let mut nsite_events = Vec::new();
+    for kind in [nsite::NAMED_KIND, nsite::ROOT_KIND] {
+        if let Ok(found) = fetch_events_paged(&client, Filter::new().kind(Kind::Custom(kind))).await
+        {
+            nsite_events.extend(found.into_iter().filter(|event| event.verify().is_ok()));
+        }
+    }
+    // Only query NIP-09 deletions for authors who actually published NIP-82 or
+    // nsite events so general social relays don't page through all global note
+    // deletions.
+    let mut authors: Vec<PublicKey> = nip82_events
+        .iter()
+        .chain(nsite_events.iter())
+        .map(|e| e.pubkey)
+        .collect();
+    authors.sort();
+    authors.dedup();
+    if !authors.is_empty()
+        && let Ok(deletions) = fetch_events_paged(
+            &client,
+            Filter::new()
+                .kind(Kind::Custom(nip82::DELETION_KIND))
+                .authors(authors),
+        )
+        .await
+    {
+        for del in deletions.into_iter().filter(|e| e.verify().is_ok()) {
+            nip82_events.push(del.clone());
+            nsite_events.push(del);
+        }
+    }
     spinner.finish(&format!(" done in {:.1}s", started.elapsed().as_secs_f32()));
     client.disconnect().await;
     Ok(Catalogue {
         created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         releases: events,
         revocations: revocation_events,
+        nip82_events,
+        nsite_events,
     })
 }
 
@@ -5028,10 +5552,12 @@ fn info_command(reference: &str, trusted_publishers: &[String], root: &Path) -> 
 async fn refresh_command(relays: &[String], user_pubkey: Option<&str>, root: &Path) -> Result<()> {
     let catalogue = fetch_catalogue_from_relays(relays, user_pubkey).await?;
     let releases = catalogue.releases.len();
+    let nip82_apps = nip82::resolve_nip82_events(&catalogue.nip82_events, OS, ARCH, &[]).len();
+    let nsites = nsite::resolve_nsite_events(&catalogue.nsite_events, &[]).len();
     let revocations = catalogue.revocations.len();
     save_refreshed_catalogue(root, &catalogue)?;
     println!(
-        "refreshed local catalogue: {releases} release(s), {revocations} revocation(s) from {} relay(s)",
+        "refreshed local catalogue: {releases} release(s), {nip82_apps} NIP-82 asset(s), {nsites} nsite(s), {revocations} revocation(s) from {} relay(s)",
         relays.len()
     );
     Ok(())
@@ -5412,6 +5938,49 @@ async fn search_matching_releases(
                     .map(str::to_owned)
                     .collect(),
             });
+        }
+    }
+    let mut nip82_seen = HashSet::<(String, String)>::new();
+    for asset in nip82::resolve_nip82_events(&catalogue.nip82_events, OS, ARCH, trusted_publishers)
+    {
+        if !nip82_seen.insert((asset.publisher.clone(), asset.identifier.clone())) {
+            continue;
+        }
+        let matches_query = query.is_empty()
+            || asset.identifier.to_ascii_lowercase().contains(&query)
+            || asset
+                .display_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+            || asset
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains(&query))
+            || asset
+                .categories
+                .iter()
+                .any(|c| c.to_ascii_lowercase().contains(&query));
+        if matches_query {
+            results.push(nip82_search_result(&asset));
+        }
+    }
+    for site in nsite::resolve_nsite_events(&catalogue.nsite_events, trusted_publishers) {
+        let matches_query = query.is_empty()
+            || site.host.to_ascii_lowercase().contains(&query)
+            || site
+                .dtag
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+            || site
+                .title
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains(&query))
+            || site
+                .description
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains(&query));
+        if matches_query {
+            results.push(nsite_search_result(&site));
         }
     }
     Ok(results)
@@ -10578,6 +11147,11 @@ fn install_locked(
     user: bool,
     allowed_capabilities: &[String],
 ) -> Result<InstalledPackage> {
+    if is_nixos() && !user && manifest.format == "npk" {
+        bail!(
+            "system-wide .npk installs into `/` are not supported on NixOS because `/nix/store` and `/usr` are immutable; use `--user`, an AppImage/Flatpak release, or `npack resolve` with a `nix-recipe`"
+        );
+    }
     fs::create_dir_all(package_dir)
         .with_context(|| format!("creating {}", package_dir.display()))?;
     let destination = package_dir.join(
@@ -10603,18 +11177,31 @@ fn install_locked(
         )?;
     }
     validate_post_install_actions(&manifest.post_install, allowed_capabilities, user)?;
-    let files = if manifest.format == "npk" {
-        let staging = package_dir.join("payload");
-        if staging.exists() {
-            fs::remove_dir_all(&staging)?;
+    let files = match manifest.format.as_str() {
+        "npk" => {
+            let staging = package_dir.join("payload");
+            if staging.exists() {
+                fs::remove_dir_all(&staging)?;
+            }
+            extract_npk(&destination, &staging)?;
+            // Fill in {{prefix}} in the files the package lists as templates,
+            // before anything is copied into the prefix.
+            templates::apply_to_staging(&staging, prefix)?;
+            install_staged_npk(&staging, prefix, &npk_entry_paths(&destination)?)?
         }
-        extract_npk(&destination, &staging)?;
-        // Fill in {{prefix}} in the files the package lists as templates,
-        // before anything is copied into the prefix.
-        templates::apply_to_staging(&staging, prefix)?;
-        install_staged_npk(&staging, prefix, &npk_entry_paths(&destination)?)?
-    } else {
-        vec![destination.clone()]
+        "appimage" => {
+            let runner = find_appimage_runner(&std::env::var("PATH").unwrap_or_default());
+            install_staged_appimage(&destination, prefix, manifest, runner.as_deref())?
+        }
+        "flatpak" => install_staged_flatpak(&destination, &manifest.name, user)?,
+        "nsite" => {
+            let nsite_staging = manifest_path
+                .parent()
+                .map(|p| p.join("nsite-files"))
+                .unwrap_or_else(|| package_dir.join("nsite-files"));
+            install_staged_nsite(&nsite_staging, &destination, prefix, &manifest.name)?
+        }
+        _ => vec![destination.clone()],
     };
     let mut files = files;
     files.extend(run_post_install(
@@ -10632,6 +11219,11 @@ fn install_locked(
         version: manifest.version.clone(),
         sha256: manifest.sha256.to_ascii_lowercase(),
         artifact: destination,
+        format: manifest.format.clone(),
+        app_id: (manifest.format == "flatpak"
+            || manifest.format == "appimage"
+            || manifest.format == "nsite")
+            .then(|| manifest.name.clone()),
         dependencies: manifest.dependencies.clone(),
         conflicts: manifest.conflicts.clone(),
         files,
@@ -11039,6 +11631,176 @@ fn npk_entry_paths(archive_path: &Path) -> Result<Vec<PathBuf>> {
         paths.push(relative);
     }
     Ok(paths)
+}
+
+fn is_nixos_at(etc_nixos: &Path, path_env: &str) -> bool {
+    etc_nixos.exists() || find_in_path("nixos-version", path_env).is_some()
+}
+
+fn is_nixos() -> bool {
+    is_nixos_at(
+        Path::new("/etc/NIXOS"),
+        &std::env::var("PATH").unwrap_or_default(),
+    )
+}
+
+fn find_appimage_runner(path_env: &str) -> Option<PathBuf> {
+    find_in_path("appimage-run", path_env)
+}
+
+fn sanitize_appimage_id(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        "appimage".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn install_staged_appimage(
+    artifact: &Path,
+    prefix: &Path,
+    manifest: &Manifest,
+    appimage_runner: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let safe_id = sanitize_appimage_id(&manifest.name);
+    let bin_name = manifest
+        .name
+        .rsplit('.')
+        .next()
+        .map(sanitize_appimage_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| safe_id.clone())
+        .to_ascii_lowercase();
+
+    let appimages_dir = prefix.join("share/npack/appimages");
+    let bin_dir = prefix.join("bin");
+    let apps_dir = prefix.join("share/applications");
+    fs::create_dir_all(&appimages_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+    fs::create_dir_all(&apps_dir)?;
+
+    let appimage_dest = appimages_dir.join(format!("{safe_id}.AppImage"));
+    fs::copy(artifact, &appimage_dest)
+        .with_context(|| format!("installing AppImage to {}", appimage_dest.display()))?;
+    fs::set_permissions(&appimage_dest, fs::Permissions::from_mode(0o755))?;
+
+    let wrapper_path = bin_dir.join(&bin_name);
+    let escaped_dest = appimage_dest.to_string_lossy().replace('\'', "'\\''");
+    let wrapper_body = if let Some(runner) = appimage_runner {
+        let escaped_runner = runner.to_string_lossy().replace('\'', "'\\''");
+        format!("#!/bin/sh\nexec '{escaped_runner}' '{escaped_dest}' \"$@\"\n")
+    } else {
+        format!("#!/bin/sh\nexec '{escaped_dest}' \"$@\"\n")
+    };
+    fs::write(&wrapper_path, wrapper_body)?;
+    fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))?;
+
+    let desktop_path = apps_dir.join(format!("{safe_id}.desktop"));
+    let summary = manifest
+        .app
+        .summary
+        .as_deref()
+        .unwrap_or(&manifest.name)
+        .replace(['\n', '\r'], " ");
+    let categories = if manifest.app.categories.is_empty() {
+        String::new()
+    } else {
+        format!("Categories={};\n", manifest.app.categories.join(";"))
+    };
+    let desktop_body = format!(
+        "[Desktop Entry]\nType=Application\nName={name}\nComment={summary}\nExec=\"{exec}\" %U\nTerminal=false\n{categories}",
+        name = manifest.name.replace(['\n', '\r'], " "),
+        exec = wrapper_path.display(),
+    );
+    fs::write(&desktop_path, desktop_body)?;
+    fs::set_permissions(&desktop_path, fs::Permissions::from_mode(0o644))?;
+
+    Ok(vec![appimage_dest, wrapper_path, desktop_path])
+}
+
+fn install_staged_flatpak(artifact: &Path, _app_id: &str, user: bool) -> Result<Vec<PathBuf>> {
+    let flatpak_bin = find_in_path("flatpak", &std::env::var("PATH").unwrap_or_default()).context(
+        "`flatpak` is not installed on PATH; install Flatpak to install .flatpak bundles",
+    )?;
+    let scope = if user { "--user" } else { "--system" };
+    let output = std::process::Command::new(flatpak_bin)
+        .args(["install", scope, "--noninteractive", "--or-update"])
+        .arg(artifact)
+        .output()
+        .context("running `flatpak install`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("flatpak install failed: {}", stderr.trim());
+    }
+    Ok(vec![artifact.to_path_buf()])
+}
+
+fn copy_dir_files_recursive(src: &Path, dst: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            copy_dir_files_recursive(&src_path, &dst_path, out)?;
+        } else {
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_path, &dst_path)?;
+            out.push(dst_path);
+        }
+    }
+    Ok(())
+}
+
+fn install_staged_nsite(
+    staging_files: &Path,
+    manifest_artifact: &Path,
+    prefix: &Path,
+    name: &str,
+) -> Result<Vec<PathBuf>> {
+    let safe_id = sanitize_appimage_id(name);
+    let site_dir = prefix.join("share/npack/nsites").join(safe_id);
+    fs::create_dir_all(&site_dir)?;
+    let mut installed = Vec::new();
+    copy_dir_files_recursive(staging_files, &site_dir, &mut installed)?;
+    let manifest_dest = site_dir.join(".nsite-manifest.json");
+    fs::copy(manifest_artifact, &manifest_dest)?;
+    installed.push(manifest_dest);
+    Ok(installed)
+}
+
+fn uninstall_flatpak(app_id: &str, user: bool) -> Result<()> {
+    let flatpak_bin = find_in_path("flatpak", &std::env::var("PATH").unwrap_or_default())
+        .context("`flatpak` is not installed on PATH; cannot uninstall Flatpak package")?;
+    let scope = if user { "--user" } else { "--system" };
+    let output = std::process::Command::new(flatpak_bin)
+        .args(["uninstall", scope, "--noninteractive", app_id])
+        .output()
+        .context("running `flatpak uninstall`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // If already uninstalled outside npack, allow npack metadata cleanup.
+        if !stderr.contains("not installed") {
+            bail!("flatpak uninstall failed: {}", stderr.trim());
+        }
+    }
+    Ok(())
 }
 
 fn install_staged_npk(staging: &Path, prefix: &Path, entries: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -11489,7 +12251,7 @@ fn remove_package_at(package: &str, store: Option<&Path>, user: bool) -> Result<
             sha256: installed.sha256,
         })
         .collect();
-    let removed = remove_locked(&publisher, name, package, &root)?;
+    let removed = remove_locked_with_scope(&publisher, name, package, &root, user)?;
     transaction.commit()?;
     refresh_desktop_caches(&prefix);
     for version in before {
@@ -11509,7 +12271,18 @@ fn remove_package_at(package: &str, store: Option<&Path>, user: bool) -> Result<
     Ok(())
 }
 
+#[allow(dead_code)]
 fn remove_locked(publisher: &str, name: &str, package: &str, root: &Path) -> Result<usize> {
+    remove_locked_with_scope(publisher, name, package, root, false)
+}
+
+fn remove_locked_with_scope(
+    publisher: &str,
+    name: &str,
+    package: &str,
+    root: &Path,
+    user: bool,
+) -> Result<usize> {
     let packages = installed_packages(Some(root))?;
     if packages.iter().any(|installed| {
         installed.dependencies.iter().any(|dependency| {
@@ -11560,6 +12333,10 @@ fn remove_locked(publisher: &str, name: &str, package: &str, root: &Path) -> Res
     let mut removed = 0;
     for installed in &packages {
         if installed.publisher == publisher && installed.name == name {
+            if installed.format == "flatpak" {
+                let app_id = installed.app_id.as_deref().unwrap_or(&installed.name);
+                uninstall_flatpak(app_id, user)?;
+            }
             for file in &installed.files {
                 let owned_by_other_package = packages.iter().any(|other| {
                     !(other.publisher == installed.publisher
@@ -11970,6 +12747,40 @@ fn doctor_tools(path: &str, home: Option<&Path>) -> Vec<Finding> {
             Finding::new(Level::Info, "Tools", "The daily update check isn't set up")
                 .fix("Copy packaging/npack-update-check.{service,timer} to ~/.config/systemd/user/ and run `systemctl --user enable --now npack-update-check.timer`."),
         );
+    }
+    if find_in_path("flatpak", path).is_some() {
+        findings.push(Finding::new(
+            Level::Ok,
+            "Tools",
+            "Flatpak is available (flatpak)",
+        ));
+    } else {
+        findings.push(
+            Finding::new(
+                Level::Info,
+                "Tools",
+                "Flatpak isn't installed, so NIP-82 .flatpak bundles can't be installed",
+            )
+            .fix("Install flatpak if you want to install sandboxed Flatpak bundles."),
+        );
+    }
+    if is_nixos_at(Path::new("/etc/NIXOS"), path) {
+        if find_appimage_runner(path).is_some() {
+            findings.push(Finding::new(
+                Level::Ok,
+                "Tools",
+                "NixOS detected with appimage-run available for AppImages",
+            ));
+        } else {
+            findings.push(
+                Finding::new(
+                    Level::Info,
+                    "Tools",
+                    "NixOS detected without appimage-run; AppImage wrappers will invoke binaries directly",
+                )
+                .fix("Enable `programs.appimage.enable = true;` in your NixOS configuration to run AppImages."),
+            );
+        }
     }
     findings
 }
@@ -12946,6 +13757,8 @@ mod tests {
                 version: "1.0.0".into(),
                 sha256: "0".repeat(64),
                 artifact: orphan_dir.join("marker"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![],
@@ -13036,6 +13849,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: package_dir.join("service.npk"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![service.clone()],
@@ -13067,6 +13882,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: dir.path().join("artifact.npk"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![path.clone()],
@@ -13124,6 +13941,8 @@ mod tests {
                 version: "1.0.0".into(),
                 sha256: "00".repeat(32),
                 artifact: store.join("first"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![shared.clone()],
@@ -13136,6 +13955,8 @@ mod tests {
                 version: "1.0.0".into(),
                 sha256: "11".repeat(32),
                 artifact: store.join("second"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![shared.clone()],
@@ -13166,6 +13987,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: dir.path().join("artifact"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![stale.clone(), current.clone()],
@@ -13199,6 +14022,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: dir.path().join("old.npk"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![old_file.clone(), shared_file.clone()],
@@ -13211,6 +14036,8 @@ mod tests {
             version: "2.0.0".into(),
             sha256: "11".repeat(32),
             artifact: dir.path().join("new.npk"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![shared_file.clone(), new_file.clone()],
@@ -13436,6 +14263,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: PathBuf::from("artifact"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![],
@@ -13450,6 +14279,8 @@ mod tests {
                 sample_release_event_with_platforms(&secret, "neutral", "2.0.0", &[])?,
             ],
             revocations: vec![],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         let statuses = catalogue_updates(
             &catalogue,
@@ -13538,6 +14369,8 @@ mod tests {
             version: version.into(),
             sha256: "00".repeat(32),
             artifact: PathBuf::from("artifact"),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![],
@@ -13557,6 +14390,8 @@ mod tests {
                 sample_release_event(&secret, "current", "1.0.0")?,
             ],
             revocations: vec![],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         let statuses = catalogue_updates(
             &catalogue,
@@ -13571,6 +14406,8 @@ mod tests {
         // A revoked newest release falls back to the next one.
         let revoked = Catalogue {
             revocations: vec![sign_revocation_event(&v3, &secret, "bad", 1_700_000_001)?],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
             ..catalogue
         };
         let statuses = catalogue_updates(
@@ -13601,6 +14438,8 @@ mod tests {
             created_at: 1_700_000_000,
             releases: vec![event.clone()],
             revocations: vec![],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         save_catalogue(dir.path(), &catalogue)?;
         assert!(load_catalogue(dir.path().join("nonexistent").as_path())?.is_none());
@@ -13622,6 +14461,8 @@ mod tests {
             created_at: 0,
             releases: vec![v1.clone(), v2.clone()],
             revocations: vec![revocation],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
 
         let entries = catalogue_entries_for(&catalogue, None, "hello");
@@ -13651,6 +14492,8 @@ mod tests {
                 created_at: 0,
                 releases: vec![event.clone()],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
 
@@ -13814,6 +14657,8 @@ mod tests {
             created_at: 1,
             releases: vec![release.clone()],
             revocations,
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         let resolve = || {
             resolve_release_locally(
@@ -14483,6 +15328,8 @@ mod tests {
                 version: "1.2.0".into(),
                 sha256: "00".repeat(32),
                 artifact: store.join("old"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![],
@@ -14878,6 +15725,8 @@ mod tests {
                 version: "2.0.0".into(),
                 sha256: "00".repeat(32),
                 artifact: store.join("libfoo"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![],
@@ -14890,6 +15739,8 @@ mod tests {
                 version: "1.0.0".into(),
                 sha256: "11".repeat(32),
                 artifact: store.join("app"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![Dependency {
                     publisher: Some("pub".into()),
                     name: "libfoo".into(),
@@ -14926,6 +15777,8 @@ mod tests {
                 version: "2.0.0".into(),
                 sha256: "00".repeat(32),
                 artifact: store.join("libfoo"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![],
@@ -14938,6 +15791,8 @@ mod tests {
                 version: "1.0.0".into(),
                 sha256: "11".repeat(32),
                 artifact: store.join("app"),
+                format: default_format(),
+                app_id: None,
                 dependencies: vec![],
                 conflicts: vec![],
                 files: vec![],
@@ -15404,6 +16259,8 @@ mod tests {
                     version: "2.1.0".into(),
                     sha256: "aa".repeat(32),
                     artifact: root.path().join("libfoo"),
+                    format: default_format(),
+                    app_id: None,
                     dependencies: vec![],
                     conflicts: vec![],
                     files: vec![],
@@ -15416,6 +16273,8 @@ mod tests {
                     version: "1.0.0".into(),
                     sha256: "bb".repeat(32),
                     artifact: root.path().join("app"),
+                    format: default_format(),
+                    app_id: None,
                     dependencies: lockfile.packages[1].dependencies.clone(),
                     conflicts: vec![],
                     files: vec![],
@@ -16766,6 +17625,8 @@ mod tests {
                 created_at: 1,
                 releases: vec![event],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -16913,6 +17774,8 @@ mod tests {
                 created_at: 1,
                 releases: vec![event],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let cache = dir
@@ -16951,6 +17814,8 @@ mod tests {
                 created_at: 1,
                 releases: vec![event],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let error = get_icon_at(dir.path(), &id, true).await.unwrap_err();
@@ -17067,6 +17932,8 @@ mod tests {
             version: manifest.version.clone(),
             sha256: manifest.sha256.clone(),
             artifact: "a.npk".into(),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![],
@@ -17260,6 +18127,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: "x".into(),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![Dependency {
                 publisher: Some(hex.clone()),
                 name: "app".into(),
@@ -17334,6 +18203,8 @@ mod tests {
             version: version.into(),
             sha256: hash.repeat(32),
             artifact: "a".into(),
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files: vec![],
@@ -17439,6 +18310,8 @@ mod tests {
                 created_at: 1,
                 releases,
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         Ok((alice, bob))
@@ -17567,6 +18440,8 @@ mod tests {
             created_at: 1,
             releases: vec![],
             revocations: vec![],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         // Nothing to lose yet: an empty first catalogue is saved.
         save_refreshed_catalogue(dir.path(), &empty)?;
@@ -17577,6 +18452,8 @@ mod tests {
             created_at: 2,
             releases: vec![sample_release_event(&secret, "hello", "1.0.0")?],
             revocations: vec![],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         save_refreshed_catalogue(dir.path(), &real)?;
         let error = save_refreshed_catalogue(dir.path(), &empty).unwrap_err();
@@ -17590,6 +18467,8 @@ mod tests {
             created_at: 3,
             releases: vec![sample_release_event(&secret, "hello", "2.0.0")?],
             revocations: vec![],
+            nip82_events: Vec::new(),
+            nsite_events: Vec::new(),
         };
         save_refreshed_catalogue(dir.path(), &newer)?;
         assert_eq!(load_catalogue(dir.path())?.unwrap().created_at, 3);
@@ -17608,6 +18487,8 @@ mod tests {
                 created_at: 1,
                 releases: vec![old.clone()],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         // The relays now only return the newer release (and repeat nothing).
@@ -17617,6 +18498,8 @@ mod tests {
                 created_at: 2,
                 releases: vec![new.clone(), old.clone()],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let kept = load_catalogue(dir.path())?.unwrap();
@@ -17628,6 +18511,8 @@ mod tests {
                 created_at: 3,
                 releases: vec![new.clone()],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let ids: Vec<_> = load_catalogue(dir.path())?
@@ -17853,6 +18738,8 @@ mod tests {
                 created_at: now - 60,
                 releases: vec![],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let fresh = status(dir.path())?;
@@ -17867,6 +18754,8 @@ mod tests {
                 created_at: now - CATALOGUE_STALE_SECS - 1,
                 releases: vec![],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         assert_eq!(status(dir.path())?["stale"], true);
@@ -17897,6 +18786,8 @@ mod tests {
                 created_at: unix_now(),
                 releases: vec![],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let status = refresh(vec!["ws://127.0.0.1:1"])?;
@@ -18169,6 +19060,8 @@ mod tests {
             version: "1.0.0".into(),
             sha256: "00".repeat(32),
             artifact: archive,
+            format: default_format(),
+            app_id: None,
             dependencies: vec![],
             conflicts: vec![],
             files,
@@ -18214,6 +19107,8 @@ mod tests {
                 created_at: 1_000,
                 releases: vec![],
                 revocations: vec![],
+                nip82_events: Vec::new(),
+                nsite_events: Vec::new(),
             },
         )?;
         let fresh = doctor_catalogue(dir.path(), 1_000 + 86_400);
@@ -18578,6 +19473,115 @@ mod tests {
         assert_eq!(item["publisher"], keys.public_key().to_hex());
         assert_eq!(item["npub"], display_publisher(&keys.public_key().to_hex()));
         assert!(item["npub"].as_str().unwrap().starts_with("npub1"));
+        Ok(())
+    }
+
+    #[test]
+    fn install_staged_appimage_creates_wrapper_and_desktop_entry_for_nixos_and_standard()
+    -> Result<()> {
+        let dir = tempdir()?;
+        let prefix = dir.path().join("prefix");
+        let artifact = dir.path().join("org.example.App.AppImage");
+        fs::write(&artifact, b"ELF-appimage-bytes")?;
+        let manifest = Manifest {
+            publisher: Keys::generate().public_key().to_hex(),
+            name: "org.example.App".into(),
+            version: "1.0.0".into(),
+            artifact: artifact.clone(),
+            sha256: "a".repeat(64),
+            dependencies: Vec::new(),
+            conflicts: Vec::new(),
+            artifact_event: None,
+            repo: None,
+            commit: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            format: "appimage".into(),
+            platforms: Vec::new(),
+            kind: None,
+            fork_of: None,
+            runtime_requires: Vec::new(),
+            provides: Vec::new(),
+            post_install: Vec::new(),
+            app: AppMetadata {
+                summary: Some("Example AppImage".into()),
+                categories: vec!["Utility".into()],
+                ..AppMetadata::default()
+            },
+        };
+
+        let runner = Path::new("/run/current-system/sw/bin/appimage-run");
+        let files = install_staged_appimage(&artifact, &prefix, &manifest, Some(runner))?;
+        assert_eq!(files.len(), 3);
+        let wrapper = fs::read_to_string(prefix.join("bin/app"))?;
+        assert!(wrapper.contains("appimage-run"));
+        assert!(wrapper.contains("org.example.App.AppImage"));
+        let desktop =
+            fs::read_to_string(prefix.join("share/applications/org.example.App.desktop"))?;
+        assert!(desktop.contains("Type=Application"));
+        assert!(desktop.contains("Categories=Utility;"));
+
+        let prefix_std = dir.path().join("prefix-std");
+        install_staged_appimage(&artifact, &prefix_std, &manifest, None)?;
+        let wrapper_std = fs::read_to_string(prefix_std.join("bin/app"))?;
+        assert!(!wrapper_std.contains("appimage-run"));
+        assert!(wrapper_std.contains("org.example.App.AppImage"));
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_tools_reports_flatpak_and_nixos_appimage_run() -> Result<()> {
+        let dir = tempdir()?;
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin)?;
+        for tool in ["flatpak", "nixos-version", "appimage-run"] {
+            let p = bin.join(tool);
+            fs::write(&p, "#!/bin/sh\n")?;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+        }
+        let findings = doctor_tools(&bin.to_string_lossy(), None);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("Flatpak is available") && f.level == Level::Ok)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.title.contains("NixOS detected with appimage-run")
+                    && f.level == Level::Ok)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_staged_nsite_copies_files_and_manifest_to_prefix() -> Result<()> {
+        let dir = tempdir()?;
+        let staging_files = dir.path().join("nsite-files");
+        fs::create_dir_all(staging_files.join("assets"))?;
+        fs::write(staging_files.join("index.html"), b"<html>hi</html>")?;
+        fs::write(staging_files.join("assets/app.js"), b"console.log(1);")?;
+        let artifact = dir.path().join("site.nsite.json");
+        fs::write(&artifact, b"{}")?;
+
+        let prefix = dir.path().join("prefix");
+        let files = install_staged_nsite(&staging_files, &artifact, &prefix, "my-nsite")?;
+        assert_eq!(files.len(), 3);
+        assert!(
+            prefix
+                .join("share/npack/nsites/my-nsite/index.html")
+                .exists()
+        );
+        assert!(
+            prefix
+                .join("share/npack/nsites/my-nsite/assets/app.js")
+                .exists()
+        );
+        assert!(
+            prefix
+                .join("share/npack/nsites/my-nsite/.nsite-manifest.json")
+                .exists()
+        );
         Ok(())
     }
 }
